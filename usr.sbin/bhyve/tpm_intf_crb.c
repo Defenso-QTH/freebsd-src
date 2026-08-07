@@ -184,6 +184,7 @@ struct tpm_crb {
 	pthread_cond_t cond;
 	bool closing;
 	bool warned_locality;
+	bool warned_unknown;
 };
 
 
@@ -456,8 +457,13 @@ tpm_crb_mem_handler(struct vcpu *vcpu __unused, const int dir,
 			 * The other fields are either readonly or we do not
 			 * support writing them.
 			 */
-			error = EINVAL;
-			goto err_out;
+			if (!crb->warned_unknown) {
+				crb->warned_unknown = true;
+				warnx("%s: ignoring write to unimplemented "
+				    "register @ %16lx [size = %d]", __func__,
+				    addr, size);
+			}
+			break;
 		}
 	}
 
