@@ -436,6 +436,26 @@ in_exec_nl(if_ctx *ctx, unsigned long action, void *data)
 
 	return (e.error);
 }
+
+/*
+ * Loopback and point-to-point interfaces accept an address without a mask.
+ * Use the historical classful mask, as the kernel does for SIOCAIFADDR; a
+ * prefix length of 0 would make the address cover every destination.
+ */
+static void
+in_setdefaultmask_nl(void)
+{
+	struct in_px *px = sintab_nl[ADDR];
+	in_addr_t i = ntohl(px->addr.s_addr);
+
+	if (IN_CLASSA(i))
+		px->plen = 32 - IN_CLASSA_NSHIFT;
+	else if (IN_CLASSB(i))
+		px->plen = 32 - IN_CLASSB_NSHIFT;
+	else
+		px->plen = 32 - IN_CLASSC_NSHIFT;
+	px->maskset = true;
+}
 #endif
 
 static void
@@ -456,6 +476,7 @@ in_postproc(if_ctx *ctx __unused, int newaddr, int ifflags)
 #else
 	if (sintab_nl[ADDR]->addrset && !sintab_nl[ADDR]->maskset && newaddr) {
 		err_nomask(ifflags);
+		in_setdefaultmask_nl();
 	}
 #endif
 }
