@@ -172,6 +172,7 @@ static struct in6_ifaddr *in6_alloc_ifa(struct ifnet *,
     struct in6_aliasreq *, int flags);
 static int in6_update_ifa_internal(struct ifnet *, struct in6_aliasreq *,
     struct in6_ifaddr *, int, int);
+static struct in6_ifaddr *in6_localip_more(struct in6_ifaddr *, bool);
 static int in6_broadcast_ifa(struct ifnet *, struct in6_aliasreq *,
     struct in6_ifaddr *, int);
 
@@ -1430,8 +1431,22 @@ in6_purgeaddr(struct ifaddr *ifa)
 	 * is not needed.
 	 */
 	if (ia->ia_flags & IFA_RTSELF) {
-		error = ifa_del_loopback_route((struct ifaddr *)ia,
-		    (struct sockaddr *)&ia->ia_addr);
+		struct in6_ifaddr *eia;
+
+		/*
+		 * If another interface has the same address, hand the route
+		 * over to it instead.
+		 */
+		eia = in6_localip_more(ia, false);
+		if (eia != NULL) {
+			error = ifa_switch_loopback_route((struct ifaddr *)eia,
+			    (struct sockaddr *)&ia->ia_addr);
+			if (error == 0)
+				eia->ia_flags |= IFA_RTSELF;
+			ifa_free(&eia->ia_ifa);
+		} else
+			error = ifa_del_loopback_route((struct ifaddr *)ia,
+			    (struct sockaddr *)&ia->ia_addr);
 		if (error == 0)
 			ia->ia_flags &= ~IFA_RTSELF;
 	}
@@ -1611,13 +1626,20 @@ in6_notify_ifa(struct ifnet *ifp, struct in6_ifaddr *ia,
 	}
 
 	/*
-	 * add a loopback route to self if not exists
+	 * Add a loopback route to self, unless another interface has the
+	 * same address and already holds that route.
 	 */
 	if (!(ia->ia_flags & IFA_RTSELF) && V_nd6_useloopback) {
-		error = ifa_add_loopback_route((struct ifaddr *)ia,
-		    (struct sockaddr *)&ia->ia_addr);
-		if (error == 0)
-			ia->ia_flags |= IFA_RTSELF;
+		struct in6_ifaddr *eia;
+
+		eia = in6_localip_more(ia, true);
+		if (eia == NULL) {
+			error = ifa_add_loopback_route((struct ifaddr *)ia,
+			    (struct sockaddr *)&ia->ia_addr);
+			if (error == 0)
+				ia->ia_flags |= IFA_RTSELF;
+		} else
+			ifa_free(&eia->ia_ifa);
 	}
 done:
 	WITNESS_WARN(WARN_GIANTOK | WARN_SLEEPOK, NULL,
@@ -1856,6 +1878,38 @@ in6_localip(struct in6_addr *in6)
 	}
 	IN6_IFADDR_RUNLOCK(&in6_ifa_tracker);
 	return (0);
+}
+
+/*
+ * Return another address with the same value as @original_ia in the same
+ * FIB, or in any FIB when rt_add_addr_allfibs is set, so that the addresses
+ * can share one loopback route.  With @rtself, only an address that holds
+ * that route.  The address is returned referenced.
+ */
+static struct in6_ifaddr *
+in6_localip_more(struct in6_ifaddr *original_ia, bool rtself)
+{
+	struct rm_priotracker in6_ifa_tracker;
+	struct in6_addr *addr = &original_ia->ia_addr.sin6_addr;
+	uint32_t fib = original_ia->ia_ifa.ifa_ifp->if_fib;
+	struct in6_ifaddr *ia;
+
+	IN6_IFADDR_RLOCK(&in6_ifa_tracker);
+	CK_LIST_FOREACH(ia, IN6ADDR_HASH(addr), ia6_hash) {
+		if (ia == original_ia ||
+		    !IN6_ARE_ADDR_EQUAL(addr, &ia->ia_addr.sin6_addr))
+			continue;
+		if (!V_rt_add_addr_allfibs &&
+		    ia->ia_ifa.ifa_ifp->if_fib != fib)
+			continue;
+		if (rtself && (ia->ia_flags & IFA_RTSELF) == 0)
+			continue;
+		ifa_ref(&ia->ia_ifa);
+		IN6_IFADDR_RUNLOCK(&in6_ifa_tracker);
+		return (ia);
+	}
+	IN6_IFADDR_RUNLOCK(&in6_ifa_tracker);
+	return (NULL);
 }
 
 /*
