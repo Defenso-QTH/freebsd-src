@@ -2120,19 +2120,32 @@ linuxkpi_dma_alloc_noncoherent(struct device *dev, size_t size, dma_addr_t *dma_
     enum dma_data_direction direction, gfp_t gfp)
 {
 	struct linux_dma_priv *priv;
+	vm_paddr_t high;
 	size_t align;
 	void *mem;
 
+	if (dev == NULL || dev->dma_priv == NULL) {
+		*dma_handle = 0;
+		return (NULL);
+	}
+	priv = dev->dma_priv;
+	/*
+	 * Like Linux, place the pages within the coherent DMA mask: drivers
+	 * hand these addresses to hardware that may only take that many bits.
+	 */
+	if (priv->dma_coherent_mask)
+		high = priv->dma_coherent_mask;
+	else
+		high = BUS_SPACE_MAXADDR_32BIT;
 	size = PAGE_ALIGN(size);
 	align = PAGE_SIZE << get_order(size);
-	mem = kmem_alloc_contig(size, gfp & GFP_NATIVE_MASK, 0, BUS_SPACE_MAXADDR,
+	mem = kmem_alloc_contig(size, gfp & GFP_NATIVE_MASK, 0, high,
 	    align, 0, VM_MEMATTR_DEFAULT);
 	if (mem == NULL) {
 		*dma_handle = 0;
 		return (NULL);
 	}
 
-	priv = dev->dma_priv;
 	*dma_handle = linux_dma_map_phys_common(dev, vtophys(mem), size, priv->dmat);
 	if (*dma_handle == 0) {
 		kmem_free(mem, size);
