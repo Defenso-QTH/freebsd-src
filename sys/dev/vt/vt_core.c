@@ -2330,8 +2330,10 @@ vt_mouse_terminput_button(struct vt_device *vd, int button)
 	vf = vw->vw_font;
 
 	/* Translate to char position. */
+	vtbuf_lock(&vw->vw_buf);
 	x = vd->vd_mx / vf->vf_width;
 	y = vd->vd_my / vf->vf_height;
+	vtbuf_unlock(&vw->vw_buf);
 	/* Avoid overflow. */
 	x = MIN(x, 255 - '!');
 	y = MIN(y, 255 - '!');
@@ -2402,7 +2404,7 @@ vt_mouse_event(int type, int x, int y, int event, int cnt, int mlevel)
 	struct vt_window *vw;
 	struct vt_font *vf;
 	term_pos_t size;
-	int len, mark;
+	int col, len, mark, row;
 
 	vd = main_vd;
 	vw = vd->vd_curwindow;
@@ -2431,10 +2433,11 @@ vt_mouse_event(int type, int x, int y, int event, int cnt, int mlevel)
 	case MOUSE_ACTION:
 	case MOUSE_MOTION_EVENT:
 		/* Movement */
+		vt_termsize(vd, vf, &size);
+
+		vtbuf_lock(&vw->vw_buf);
 		x += vd->vd_mx;
 		y += vd->vd_my;
-
-		vt_termsize(vd, vf, &size);
 
 		/* Apply limits. */
 		x = MAX(x, 0);
@@ -2442,7 +2445,6 @@ vt_mouse_event(int type, int x, int y, int event, int cnt, int mlevel)
 		x = MIN(x, (size.tp_col * vf->vf_width) - 1);
 		y = MIN(y, (size.tp_row * vf->vf_height) - 1);
 
-		vtbuf_lock(&vw->vw_buf);
 		vd->vd_mx = x;
 		vd->vd_my = y;
 		if (vd->vd_mstate & (MOUSE_BUTTON1DOWN | VT_MOUSE_EXTENDBUTTON))
@@ -2511,8 +2513,11 @@ vt_mouse_event(int type, int x, int y, int event, int cnt, int mlevel)
 	else
 		vd->vd_mstate &= ~event;
 
-	if (vtbuf_set_mark(&vw->vw_buf, mark, vd->vd_mx / vf->vf_width,
-	    vd->vd_my / vf->vf_height) == 1) {
+	vtbuf_lock(&vw->vw_buf);
+	col = vd->vd_mx / vf->vf_width;
+	row = vd->vd_my / vf->vf_height;
+	vtbuf_unlock(&vw->vw_buf);
+	if (vtbuf_set_mark(&vw->vw_buf, mark, col, row) == 1) {
 		/*
 		 * We have something marked to copy, so update pointer to
 		 * window with selection.
