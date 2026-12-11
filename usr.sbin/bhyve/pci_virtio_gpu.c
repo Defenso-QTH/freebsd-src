@@ -440,26 +440,42 @@ struct vtgpu_softc {
 	TAILQ_HEAD(, vtgpu_paced) vsc_awaits;
 	bool			vsc_release_ok;
 	/*
-	 * Control queue blocking (present_block=on).  Once a frame has gone
-	 * to the viewer, no further guest command is taken off the control
-	 * queue until the viewer releases it or VTGPU_BLOCK_MS passes.
+	 * Control queue blocking (present_block=on).  While a frame handed to
+	 * the viewer has not been released, the guest's next present is not
+	 * taken off the control queue, and neither is anything behind it,
+	 * until the release comes or VTGPU_BLOCK_MS passes.
 	 *
 	 * Holding a present's response does not pace a guest that does not
 	 * wait for it: an unfenced RESOURCE_FLUSH or SET_SCANOUT is complete
 	 * as far as the guest is concerned once it is queued.  Not running
-	 * its next commands does.  The guest's next GL submission, its next
-	 * flip and every fence behind them wait, so the guest renders at the
-	 * rate the viewer draws.  Measured without it: vkcube at ~600 flushes
-	 * a second against 60 draws, so each frame shown was 8 to 12 guest
-	 * frames after the last, and a per-frame animation advanced unevenly.
+	 * its next present does.  Measured without it: vkcube at ~600
+	 * flushes a second against 60 draws, so each frame shown was 8 to 12
+	 * guest frames after the last, and a per-frame animation advanced
+	 * unevenly.
 	 *
-	 * The cursor queue is not blocked, and fences of commands already
+	 * The queue is stopped at the next present rather than right after
+	 * the last one.  Stopping right after it left the queue closed for
+	 * nearly the whole frame, since the release only comes after the
+	 * viewer's next draw: the guest could do no GPU work for its next
+	 * frame in the meantime, and work it waits on synchronously, such as
+	 * texture uploads, crawled -- a game skipped whole menu animations.
+	 * Stopping at the present lets the next frame be rendered while the
+	 * last one waits to be drawn, as double buffering does.
+	 *
+	 * A guest presenting from a single buffer is the exception: there
+	 * the next frame is drawn into the buffer being read, so the queue is
+	 * stopped right after the present as before.
+	 *
+	 * The cursor queue is never blocked, and fences of commands already
 	 * taken keep retiring.
 	 */
 	bool			vsc_block_cfg;
 	bool			vsc_blocked;
 	struct timespec		vsc_block_since;
 	uintmax_t		vsc_published;	/* frames handed to the viewer */
+	bool			vsc_pub_pending; /* last frame not released */
+	struct timespec		vsc_pub_when;	/* when it was handed over */
+	long			vsc_relgap_last; /* ms between last releases */
 	unsigned		vsc_inflight;	/* published, not yet released */
 	uintmax_t		vsc_await_late;
 	unsigned		vsc_awaits_n;
@@ -776,6 +792,8 @@ vtgpu_note_pub(struct vtgpu_softc *sc, uint32_t res_id)
 		sc->vsc_recent_n++;
 
 	clock_gettime(CLOCK_MONOTONIC, &now);
+	sc->vsc_pub_pending = true;
+	sc->vsc_pub_when = now;
 	if (sc->vsc_d_when.tv_sec == 0 && sc->vsc_d_when.tv_nsec == 0) {
 		sc->vsc_d_when = now;
 		return;
@@ -900,29 +918,84 @@ vtgpu_ms_since(const struct timespec *then, const struct timespec *now)
 }
 
 /*
- * A frame has just been handed to the viewer: stop taking control queue
- * commands until it is released.  Caller holds vsc_mtx.
+ * Whether to block for the viewer at all.  Caller holds vsc_mtx.
  *
  * Only for a viewer that is drawing.  One that has never released, or has
- * not released within VTGPU_AWAIT_TIMEOUT_MS, is hidden, wedged or too old to
- * send releases, and blocking on it would cap the guest at one frame per
- * deadline for no picture.
+ * not released within VTGPU_AWAIT_TIMEOUT_MS, is wedged or too old to send
+ * releases.  A hidden one still releases now and then -- every 500ms or so
+ * -- but each block would run to its deadline for no picture, holding the
+ * guest back for half of every second; releases further apart than a block
+ * may last say the viewer is not drawing at its display rate.
+ */
+static bool
+vtgpu_block_wanted(const struct vtgpu_softc *sc, const struct timespec *now)
+{
+
+	return (sc->vsc_block_cfg && !sc->vsc_blocked && sc->vsc_release_ok &&
+	    gpu_display_connected(sc->vsc_display) &&
+	    vtgpu_ms_since(&sc->vsc_last_release, now) <
+	    VTGPU_AWAIT_TIMEOUT_MS &&
+	    sc->vsc_relgap_last < VTGPU_BLOCK_MS);
+}
+
+/*
+ * Single-buffered guest: a frame has just been handed to the viewer, so stop
+ * taking control queue commands until it is released.  Caller holds vsc_mtx.
  */
 static void
-vtgpu_block_begin(struct vtgpu_softc *sc)
+vtgpu_block_after_present(struct vtgpu_softc *sc)
 {
 	struct timespec now;
 
-	if (!sc->vsc_block_cfg || sc->vsc_blocked || !sc->vsc_release_ok ||
-	    !gpu_display_connected(sc->vsc_display))
-		return;
 	clock_gettime(CLOCK_MONOTONIC, &now);
-	if (vtgpu_ms_since(&sc->vsc_last_release, &now) >=
-	    VTGPU_AWAIT_TIMEOUT_MS)
+	if (!vtgpu_block_wanted(sc, &now))
 		return;
 	sc->vsc_blocked = true;
 	sc->vsc_block_since = now;
 	sc->vsc_d_block++;
+}
+
+/*
+ * Is this command the guest's next present, arriving while the last frame is
+ * still waiting to be drawn?  If so the control queue stops in front of it.
+ * Caller holds vsc_mtx.
+ */
+static bool
+vtgpu_block_before_present(struct vtgpu_softc *sc,
+    const struct virtio_gpu_ctrl_hdr *hdr, size_t cmdlen)
+{
+	const struct virtio_gpu_resource_flush *flush;
+	struct timespec now;
+
+	if (!sc->vsc_pub_pending)
+		return (false);
+	switch (hdr->type) {
+	case VIRTIO_GPU_CMD_SET_SCANOUT:
+	case VIRTIO_GPU_CMD_SET_SCANOUT_BLOB:
+		break;
+	case VIRTIO_GPU_CMD_RESOURCE_FLUSH:
+		/* Only a flush of the scanout is published. */
+		flush = (const void *)hdr;
+		if (cmdlen < sizeof(*flush) ||
+		    flush->resource_id != sc->vsc_scanout_res)
+			return (false);
+		break;
+	default:
+		return (false);
+	}
+
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	if (!vtgpu_block_wanted(sc, &now))
+		return (false);
+	if (vtgpu_ms_since(&sc->vsc_pub_when, &now) >= VTGPU_BLOCK_MS) {
+		sc->vsc_pub_pending = false;
+		sc->vsc_d_blate++;
+		return (false);
+	}
+	sc->vsc_blocked = true;
+	sc->vsc_block_since = sc->vsc_pub_when;
+	sc->vsc_d_block++;
+	return (true);
 }
 
 /* Caller holds vsc_mtx. */
@@ -956,6 +1029,7 @@ vtgpu_block_expire(struct vtgpu_softc *sc)
 	if (ms < VTGPU_BLOCK_MS)
 		return ((int)(VTGPU_BLOCK_MS - ms));
 	vtgpu_block_end(sc, &now);
+	sc->vsc_pub_pending = false;	/* let the held present through */
 	sc->vsc_d_blate++;
 	return (-1);
 }
@@ -1029,10 +1103,12 @@ vtgpu_frame_released(void *arg, uint32_t buffer_id __unused)
 			    1000000;
 			if (gap > sc->vsc_d_relgap)
 				sc->vsc_d_relgap = gap;
+			sc->vsc_relgap_last = gap;
 		}
 		sc->vsc_last_release = now;
 	}
 	sc->vsc_d_rel++;
+	sc->vsc_pub_pending = false;
 	/*
 	 * Count from this draw, do not subtract one.
 	 *
@@ -2514,6 +2590,17 @@ vtgpu_process_controlq(struct vtgpu_softc *sc, int qidx)
 
 		const struct virtio_gpu_ctrl_hdr *hdr = cmdbuf;
 
+		/*
+		 * Leave the present on the ring until the last frame has been
+		 * drawn; it is taken again once the worker is woken.
+		 */
+		if (vtgpu_max_inflight(sc) > 0 &&
+		    vtgpu_block_before_present(sc, hdr, cmdlen)) {
+			free(cmdbuf);
+			vq_retchains(vq, 1);
+			break;
+		}
+
 		DPRINTF("cmd type=0x%x ctx=%u fence_id=%lu flags=0x%x",
 		    hdr->type, hdr->ctx_id, (unsigned long)hdr->fence_id,
 		    hdr->flags);
@@ -2691,8 +2778,9 @@ vtgpu_process_controlq(struct vtgpu_softc *sc, int qidx)
 		virgl_renderer_poll();
 		vtgpu_pubs_expire(sc);
 
-		if (sc->vsc_published != published)
-			vtgpu_block_begin(sc);
+		if (sc->vsc_published != published &&
+		    vtgpu_max_inflight(sc) == 0)
+			vtgpu_block_after_present(sc);
 	}
 }
 
