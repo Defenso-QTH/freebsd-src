@@ -2701,6 +2701,47 @@ vtgpu_kq_setup(struct vtgpu_softc *sc)
 	    sc->vsc_poll_fd < 0 ? ", queue kicks only" : "");
 }
 
+/*
+ * Sleep until a queue kick, fence progress or `ms' milliseconds have passed,
+ * whichever comes first; ms < 0 waits for a kick alone.  Called and returns
+ * with vsc_mtx held.  Returns true if the time ran out.
+ */
+static bool
+vtgpu_idle_wait(struct vtgpu_softc *sc, int ms)
+{
+	struct timespec ts;
+
+	if (ms < 0) {
+		pthread_cond_wait(&sc->vsc_cnd, &sc->vsc_mtx);
+		return (false);
+	}
+	if (sc->vsc_kq >= 0) {
+		struct kevent ev[2];
+		int nev;
+
+		ts.tv_sec = ms / 1000;
+		ts.tv_nsec = (long)(ms % 1000) * 1000000L;
+		/*
+		 * kevent() blocks, so the mutex must be dropped around it.  A
+		 * queue kick in that window is not lost: the user event stays
+		 * pending and returns immediately.
+		 */
+		pthread_mutex_unlock(&sc->vsc_mtx);
+		nev = kevent(sc->vsc_kq, NULL, 0, ev, nitems(ev), &ts);
+		pthread_mutex_lock(&sc->vsc_mtx);
+		return (nev == 0);
+	}
+	clock_gettime(CLOCK_REALTIME, &ts);
+	ts.tv_sec += ms / 1000;
+	ts.tv_nsec += (long)(ms % 1000) * 1000000L;
+	if (ts.tv_nsec >= 1000000000L) {
+		ts.tv_sec++;
+		ts.tv_nsec -= 1000000000L;
+	}
+	return (pthread_cond_timedwait(&sc->vsc_cnd, &sc->vsc_mtx, &ts) ==
+	    ETIMEDOUT);
+}
+
 static void *
 vtgpu_worker(void *arg)
 {
@@ -2728,133 +2769,57 @@ vtgpu_worker(void *arg)
 		while (sc->vsc_running &&
 		    !vq_has_descs(&sc->vsc_queues[VTGPU_CONTROLQ]) &&
 		    !vq_has_descs(&sc->vsc_queues[VTGPU_CURSORQ])) {
-			if (!TAILQ_EMPTY(&sc->vsc_paced)) {
-				/*
-				 * A flip completion is due shortly; sleep
-				 * only that long.  The guest is waiting on
-				 * it, so overshooting shows up directly as a
-				 * lower frame rate.
-				 */
-				int due_ms = vtgpu_paced_expire(sc);
+			bool fences, late;
+			int d, wait_ms;
 
-				if (due_ms >= 0) {
-					struct timespec ts = {
-						.tv_sec = 0,
-						.tv_nsec = (due_ms ? due_ms :
-						    1) * 1000000L
-					};
+			/*
+			 * One wait for everything the worker owes: paced flip
+			 * completions, the viewer's silence deadline and fence
+			 * progress.  Each used to have its own sleep, and the
+			 * first two slept in nanosleep() -- which no queue kick
+			 * can cut short and which skipped virgl_renderer_poll()
+			 * altogether.  While a present was held for the viewer,
+			 * no guest fence retired and every submission waited up
+			 * to 10ms to be noticed, which is irregular frame times
+			 * exactly when the pacing is meant to steady them.
+			 *
+			 * Fenced commands awaiting GPU completion still bound the
+			 * wait by the backstop: the guest may be blocked on one
+			 * and ring nothing, and their fences -- like those of
+			 * frames held for their rendering -- only retire inside
+			 * virgl_renderer_poll().
+			 */
+			wait_ms = vtgpu_paced_expire(sc);
+			d = vtgpu_awaits_expire(sc);
+			if (d >= 0 && (wait_ms < 0 || d < wait_ms))
+				wait_ms = d;
+			fences = !TAILQ_EMPTY(&sc->vsc_fences) ||
+			    !TAILQ_EMPTY(&sc->vsc_pubs);
+			if (fences &&
+			    (wait_ms < 0 || wait_ms > VTGPU_KQ_BACKSTOP_MS))
+				wait_ms = VTGPU_KQ_BACKSTOP_MS;
+			if (wait_ms == 0)
+				wait_ms = 1;	/* due within the millisecond */
 
-					pthread_mutex_unlock(&sc->vsc_mtx);
-					nanosleep(&ts, NULL);
-					pthread_mutex_lock(&sc->vsc_mtx);
-					vtgpu_paced_expire(sc);
-					continue;
-				}
-			}
-			if (!TAILQ_EMPTY(&sc->vsc_awaits)) {
-				/*
-				 * Presents are held for the viewer.  The
-				 * release completes a chain from the mevent
-				 * thread, so all the worker owes here is the
-				 * silence deadline -- and while the viewer is
-				 * drawing, the backlog stays held on purpose,
-				 * so sleeping the millisecond backstop would
-				 * spin at a thousand wakeups a second for as
-				 * long as the guest is throttled.  Sleep
-				 * towards the deadline instead, capped so a
-				 * queue kick is still noticed promptly.
-				 */
-				int due_ms = vtgpu_awaits_expire(sc);
+			late = vtgpu_idle_wait(sc, wait_ms);
+			if (!fences)
+				continue;
 
-				if (due_ms >= 0) {
-					long ms = due_ms > 10 ? 10 :
-					    (due_ms ? due_ms :
-					    VTGPU_KQ_BACKSTOP_MS);
-					struct timespec ts = {
-						.tv_sec = 0,
-						.tv_nsec = ms * 1000000L
-					};
+			sc->vsc_fwait++;
+			if (late)
+				sc->vsc_fwait_late++;
+			virgl_renderer_poll();
+			vtgpu_pubs_expire(sc);
 
-					pthread_mutex_unlock(&sc->vsc_mtx);
-					nanosleep(&ts, NULL);
-					pthread_mutex_lock(&sc->vsc_mtx);
-					continue;
-				}
-			}
-			if (!TAILQ_EMPTY(&sc->vsc_fences) ||
-			    !TAILQ_EMPTY(&sc->vsc_pubs)) {
-				/*
-				 * Fenced commands are awaiting GPU completion.
-				 * The guest may be blocked on one of those
-				 * fences and will not ring a queue again, so we
-				 * must not sleep indefinitely: wait for fence
-				 * progress until the list drains (write_fence
-				 * releases each chain as its fence fires).
-				 * Without this the guest hangs forever on the
-				 * first fenced submit/transfer.
-				 *
-				 * The same applies to frames held for their
-				 * rendering to complete: those fences also
-				 * only retire inside virgl_renderer_poll(),
-				 * and nothing obliges the guest to send more
-				 * work afterwards.  Waiting for a kick that
-				 * may never come left the display frozen
-				 * until the guest happened to draw again.
-				 */
-				sc->vsc_fwait++;
-				if (sc->vsc_kq >= 0) {
-					struct kevent ev[2];
-					struct timespec ts = {
-						.tv_sec = 0,
-						.tv_nsec =
-						    VTGPU_KQ_BACKSTOP_MS *
-						    1000000L
-					};
-					int nev;
-
-					/*
-					 * kevent() blocks, so the mutex must be
-					 * dropped around it.  A queue kick in
-					 * that window is not lost: the user
-					 * event stays pending and returns
-					 * immediately below.
-					 */
-					pthread_mutex_unlock(&sc->vsc_mtx);
-					nev = kevent(sc->vsc_kq, NULL, 0, ev,
-					    nitems(ev), &ts);
-					pthread_mutex_lock(&sc->vsc_mtx);
-					if (nev == 0)
-						sc->vsc_fwait_late++;
-				} else {
-					struct timespec ts;
-
-					clock_gettime(CLOCK_REALTIME, &ts);
-					ts.tv_nsec += 1000000;	/* 1 ms */
-					if (ts.tv_nsec >= 1000000000L) {
-						ts.tv_sec++;
-						ts.tv_nsec -= 1000000000L;
-					}
-					pthread_cond_timedwait(&sc->vsc_cnd,
-					    &sc->vsc_mtx, &ts);
-					sc->vsc_fwait_late++;
-				}
-				virgl_renderer_poll();
-				vtgpu_pubs_expire(sc);
-
-				/*
-				 * Periodic, and rare enough to be free: tells
-				 * us whether this path is hot at all and how
-				 * often we fall through to the backstop rather
-				 * than being woken by an event.
-				 */
-				if ((sc->vsc_fwait & 0xffff) == 0)
-					EPRINTLN("vtgpu: fence waits=%ju "
-					    "backstop=%ju", (uintmax_t)
-					    sc->vsc_fwait, (uintmax_t)
-					    sc->vsc_fwait_late);
-			} else {
-				pthread_cond_wait(&sc->vsc_cnd, &sc->vsc_mtx);
-			}
+			/*
+			 * Periodic, and rare enough to be free: tells us whether
+			 * this path is hot at all and how often we fall through
+			 * to the backstop rather than being woken by an event.
+			 */
+			if ((sc->vsc_fwait & 0xffff) == 0)
+				EPRINTLN("vtgpu: fence waits=%ju backstop=%ju",
+				    (uintmax_t)sc->vsc_fwait,
+				    (uintmax_t)sc->vsc_fwait_late);
 		}
 
 		if (!sc->vsc_running)
