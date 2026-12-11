@@ -432,6 +432,27 @@ struct vtgpu_softc {
 	 */
 	TAILQ_HEAD(, vtgpu_paced) vsc_awaits;
 	bool			vsc_release_ok;
+	/*
+	 * Control queue blocking (present_block=on).  Once a frame has gone
+	 * to the viewer, no further guest command is taken off the control
+	 * queue until the viewer releases it or VTGPU_BLOCK_MS passes.
+	 *
+	 * Holding a present's response does not pace a guest that does not
+	 * wait for it: an unfenced RESOURCE_FLUSH or SET_SCANOUT is complete
+	 * as far as the guest is concerned once it is queued.  Not running
+	 * its next commands does.  The guest's next GL submission, its next
+	 * flip and every fence behind them wait, so the guest renders at the
+	 * rate the viewer draws.  Measured without it: vkcube at ~600 flushes
+	 * a second against 60 draws, so each frame shown was 8 to 12 guest
+	 * frames after the last, and a per-frame animation advanced unevenly.
+	 *
+	 * The cursor queue is not blocked, and fences of commands already
+	 * taken keep retiring.
+	 */
+	bool			vsc_block_cfg;
+	bool			vsc_blocked;
+	struct timespec		vsc_block_since;
+	uintmax_t		vsc_published;	/* frames handed to the viewer */
 	unsigned		vsc_inflight;	/* published, not yet released */
 	uintmax_t		vsc_await_late;
 	unsigned		vsc_awaits_n;
@@ -484,6 +505,9 @@ struct vtgpu_softc {
 	uintmax_t		vsc_d_rel;	/* releases received */
 	uintmax_t		vsc_d_dump;	/* frames let through on silence */
 	uintmax_t		vsc_d_capped;	/* not held: backlog at the cap */
+	uintmax_t		vsc_d_block;	/* control queue blocks entered */
+	uintmax_t		vsc_d_blate;	/* ... ended by the deadline */
+	long			vsc_d_blockmax;	/* longest block, ms */
 	long			vsc_d_relgap;	/* longest gap between releases */
 	struct timespec		vsc_d_when;
 	uint8_t			*vsc_res_reported;
@@ -738,6 +762,7 @@ vtgpu_note_pub(struct vtgpu_softc *sc, uint32_t res_id)
 	struct timespec now;
 	long ms;
 
+	sc->vsc_published++;
 	sc->vsc_recent_res[sc->vsc_recent_i] = res_id;
 	sc->vsc_recent_i = (sc->vsc_recent_i + 1) % VTGPU_RECENT_PUBS;
 	if (sc->vsc_recent_n < VTGPU_RECENT_PUBS)
@@ -756,19 +781,22 @@ vtgpu_note_pub(struct vtgpu_softc *sc, uint32_t res_id)
 	EPRINTLN("vtgpu: %ldms present: scanout=%ju flush=%ju | declined: "
 	    "fenced=%ju under=%ju capped=%ju noack=%ju noviewer=%ju | held=%ju "
 	    "rel=%ju relgap=%ldms drain=%ju inflight=%u max=%u bufs=%u "
-	    "late=%ju",
+	    "late=%ju | block=%ju blate=%ju blockmax=%ldms",
 	    ms, sc->vsc_d_scanout, sc->vsc_d_flush,
 	    sc->vsc_d_fenced, sc->vsc_d_under, sc->vsc_d_capped, sc->vsc_d_noack,
 	    sc->vsc_d_noview, sc->vsc_d_held,
 	    sc->vsc_d_rel, sc->vsc_d_relgap, sc->vsc_d_dump,
 	    sc->vsc_inflight, vtgpu_max_inflight(sc) + 1,
-	    sc->vsc_recent_n, (uintmax_t)sc->vsc_await_late);
+	    sc->vsc_recent_n, (uintmax_t)sc->vsc_await_late,
+	    sc->vsc_d_block, sc->vsc_d_blate, sc->vsc_d_blockmax);
 
 	sc->vsc_d_scanout = sc->vsc_d_flush = sc->vsc_d_fenced = 0;
 	sc->vsc_d_held = sc->vsc_d_under = sc->vsc_d_noview = 0;
 	sc->vsc_d_noack = sc->vsc_d_rel = sc->vsc_d_dump = 0;
 	sc->vsc_d_relgap = 0;
 	sc->vsc_d_capped = 0;
+	sc->vsc_d_block = sc->vsc_d_blate = 0;
+	sc->vsc_d_blockmax = 0;
 	sc->vsc_d_when = now;
 }
 
@@ -848,6 +876,104 @@ vtgpu_await_hold(struct vtgpu_softc *sc, struct vqueue_info *vq,
 }
 
 /*
+ * How long the control queue stays blocked waiting for a release.  The viewer
+ * releases a frame after its next host frame callback and the GPU fence of
+ * its draw, under 20ms at 60Hz; a release missing a whole frame on top of
+ * that is still inside this.  Past it the viewer is taken to have stopped
+ * drawing and the guest goes on.
+ */
+#define	VTGPU_BLOCK_MS		50
+
+static long
+vtgpu_ms_since(const struct timespec *then, const struct timespec *now)
+{
+
+	return ((now->tv_sec - then->tv_sec) * 1000 +
+	    (now->tv_nsec - then->tv_nsec) / 1000000);
+}
+
+/*
+ * A frame has just been handed to the viewer: stop taking control queue
+ * commands until it is released.  Caller holds vsc_mtx.
+ *
+ * Only for a viewer that is drawing.  One that has never released, or has
+ * not released within VTGPU_AWAIT_TIMEOUT_MS, is hidden, wedged or too old to
+ * send releases, and blocking on it would cap the guest at one frame per
+ * deadline for no picture.
+ */
+static void
+vtgpu_block_begin(struct vtgpu_softc *sc)
+{
+	struct timespec now;
+
+	if (!sc->vsc_block_cfg || sc->vsc_blocked || !sc->vsc_release_ok ||
+	    !gpu_display_connected(sc->vsc_display))
+		return;
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	if (vtgpu_ms_since(&sc->vsc_last_release, &now) >=
+	    VTGPU_AWAIT_TIMEOUT_MS)
+		return;
+	sc->vsc_blocked = true;
+	sc->vsc_block_since = now;
+	sc->vsc_d_block++;
+}
+
+/* Caller holds vsc_mtx. */
+static void
+vtgpu_block_end(struct vtgpu_softc *sc, const struct timespec *now)
+{
+	long ms;
+
+	if (!sc->vsc_blocked)
+		return;
+	sc->vsc_blocked = false;
+	ms = vtgpu_ms_since(&sc->vsc_block_since, now);
+	if (ms > sc->vsc_d_blockmax)
+		sc->vsc_d_blockmax = ms;
+}
+
+/*
+ * End a block whose release did not come in time.  Returns ms until the
+ * deadline, or -1 when the control queue is not blocked.
+ */
+static int
+vtgpu_block_expire(struct vtgpu_softc *sc)
+{
+	struct timespec now;
+	long ms;
+
+	if (!sc->vsc_blocked)
+		return (-1);
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	ms = vtgpu_ms_since(&sc->vsc_block_since, &now);
+	if (ms < VTGPU_BLOCK_MS)
+		return ((int)(VTGPU_BLOCK_MS - ms));
+	vtgpu_block_end(sc, &now);
+	sc->vsc_d_blate++;
+	return (-1);
+}
+
+/*
+ * Make the worker re-examine its queues.  An EVFILT_USER trigger is sticky,
+ * so one racing with the worker's check is still pending when it calls
+ * kevent() and wakes it immediately; a condvar signal with no waiter is
+ * lost, which is why the kqueue is what makes the wait correct.
+ */
+static void
+vtgpu_wake(struct vtgpu_softc *sc)
+{
+
+	if (sc->vsc_kq >= 0) {
+		struct kevent kev;
+
+		EV_SET(&kev, VTGPU_KQ_NOTIFY, EVFILT_USER, 0, NOTE_TRIGGER,
+		    0, NULL);
+		(void)kevent(sc->vsc_kq, &kev, 1, NULL, 0, NULL);
+	}
+	pthread_cond_signal(&sc->vsc_cnd);
+}
+
+/*
  * Complete held presents.  Caller holds vsc_mtx.
  *
  * all=false completes exactly one, which is what a release means: the guest
@@ -917,6 +1043,10 @@ vtgpu_frame_released(void *arg, uint32_t buffer_id __unused)
 	 */
 	sc->vsc_inflight = 0;
 	vtgpu_awaits_complete(sc, false);
+	if (sc->vsc_blocked) {
+		vtgpu_block_end(sc, &sc->vsc_last_release);
+		vtgpu_wake(sc);
+	}
 	pthread_mutex_unlock(&sc->vsc_mtx);
 }
 
@@ -2328,9 +2458,11 @@ vtgpu_process_controlq(struct vtgpu_softc *sc, int qidx)
 	struct vqueue_info *vq = &sc->vsc_queues[qidx];
 	struct iovec iov[VTGPU_MAXIOV];
 	struct vi_req req;
+	uintmax_t published;
 	int n;
 
-	while (vq_has_descs(vq)) {
+	while (!sc->vsc_blocked && vq_has_descs(vq)) {
+		published = sc->vsc_published;
 		n = vq_getchain(vq, iov, VTGPU_MAXIOV, &req);
 		if (n < 0)
 			errx(1, "vtgpu: vq_getchain error");
@@ -2535,6 +2667,9 @@ vtgpu_process_controlq(struct vtgpu_softc *sc, int qidx)
 		/* Drain any fences that have completed. */
 		virgl_renderer_poll();
 		vtgpu_pubs_expire(sc);
+
+		if (sc->vsc_published != published)
+			vtgpu_block_begin(sc);
 	}
 }
 
@@ -2692,6 +2827,9 @@ vtgpu_kq_setup(struct vtgpu_softc *sc)
 	if (sc->vsc_refresh_hz != 0)
 		EPRINTLN("vtgpu: flip pacing active (%u Hz)",
 		    sc->vsc_refresh_hz);
+	if (sc->vsc_block_cfg)
+		EPRINTLN("vtgpu: control queue blocks on presented frames "
+		    "(deadline %dms)", VTGPU_BLOCK_MS);
 	if (sc->vsc_defer_frames)
 		EPRINTLN("vtgpu: frame deferral ENABLED (timeout %dms) -- "
 		    "known to hang the guest, see pci_virtio_gpu.c",
@@ -2767,15 +2905,16 @@ vtgpu_worker(void *arg)
 
 	while (sc->vsc_running) {
 		while (sc->vsc_running &&
-		    !vq_has_descs(&sc->vsc_queues[VTGPU_CONTROLQ]) &&
+		    (sc->vsc_blocked ||
+		    !vq_has_descs(&sc->vsc_queues[VTGPU_CONTROLQ])) &&
 		    !vq_has_descs(&sc->vsc_queues[VTGPU_CURSORQ])) {
 			bool fences, late;
 			int d, wait_ms;
 
 			/*
 			 * One wait for everything the worker owes: paced flip
-			 * completions, the viewer's silence deadline and fence
-			 * progress.  Each used to have its own sleep, and the
+			 * completions, the viewer's silence deadline, the end
+			 * of a control queue block and fence progress.  Each used to have its own sleep, and the
 			 * first two slept in nanosleep() -- which no queue kick
 			 * can cut short and which skipped virgl_renderer_poll()
 			 * altogether.  While a present was held for the viewer,
@@ -2793,6 +2932,13 @@ vtgpu_worker(void *arg)
 			d = vtgpu_awaits_expire(sc);
 			if (d >= 0 && (wait_ms < 0 || d < wait_ms))
 				wait_ms = d;
+			if (sc->vsc_blocked) {
+				d = vtgpu_block_expire(sc);
+				if (d < 0)
+					continue;	/* just ended */
+				if (wait_ms < 0 || d < wait_ms)
+					wait_ms = d;
+			}
 			fences = !TAILQ_EMPTY(&sc->vsc_fences) ||
 			    !TAILQ_EMPTY(&sc->vsc_pubs);
 			if (fences &&
@@ -2841,23 +2987,8 @@ vtgpu_qnotify(void *arg, struct vqueue_info *vq __unused)
 {
 	struct vtgpu_softc *sc = arg;
 
-	/*
-	 * Trigger before signalling: an EVFILT_USER trigger is sticky, so
-	 * one racing with the worker's descriptor check is still pending
-	 * when it calls kevent() and wakes it immediately.  A condvar
-	 * signal delivered with no waiter is simply lost, which is why the
-	 * kqueue path -- not a bare poll() on the fence fd -- is what makes
-	 * an event-driven wait correct here.
-	 */
-	if (sc->vsc_kq >= 0) {
-		struct kevent kev;
-
-		EV_SET(&kev, VTGPU_KQ_NOTIFY, EVFILT_USER, 0, NOTE_TRIGGER,
-		    0, NULL);
-		(void)kevent(sc->vsc_kq, &kev, 1, NULL, 0, NULL);
-	}
 	pthread_mutex_lock(&sc->vsc_mtx);
-	pthread_cond_signal(&sc->vsc_cnd);
+	vtgpu_wake(sc);
 	pthread_mutex_unlock(&sc->vsc_mtx);
 }
 
@@ -3470,6 +3601,8 @@ pci_vtgpu_init(struct pci_devinst *pi, nvlist_t *nvl)
 		    "scanout_linear", false);
 		sc->vsc_defer_frames = get_config_bool_node_default(nvl,
 		    "frame_fence", false);
+		sc->vsc_block_cfg = get_config_bool_node_default(nvl,
+		    "present_block", false);
 		{
 			const char *r = get_config_value_node(nvl, "refresh");
 
