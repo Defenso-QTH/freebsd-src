@@ -380,9 +380,16 @@ struct vtgpu_softc {
 	 * without this the probe would query virglrenderer and write two log
 	 * lines sixty times a second, on the worker thread, in the guest's
 	 * command path.  Each distinct buffer is worth describing once.
+	 *
+	 * A buffer is forgotten when the guest unrefs it, and when the table
+	 * is full the oldest entry makes room.  It used to stop recording at
+	 * eight: a session that had bound eight scanouts -- a login screen, a
+	 * desktop, a compositor started twice -- then took every later buffer
+	 * for a new one on every flip, and published each flip a second time.
 	 */
 	uint32_t		vsc_seen_scanout[8];
 	unsigned		vsc_seen_n;
+	unsigned		vsc_seen_next;	/* slot to reuse when full */
 	/* Set by SET_SCANOUT, consumed by the response path. */
 	unsigned		vsc_scanout_seen_total;
 	uint32_t		vsc_own_fence_next;
@@ -1372,6 +1379,15 @@ vtgpu_cmd_resource_unref(struct vtgpu_softc *sc, struct vqueue_info *vq,
 	 * fixed-size table fills up and every later map_blob fails.
 	 */
 	sc->vsc_unref++;
+	for (unsigned i = 0; i < sc->vsc_seen_n; i++) {
+		if (sc->vsc_seen_scanout[i] != cmd->resource_id)
+			continue;
+		sc->vsc_seen_scanout[i] =
+		    sc->vsc_seen_scanout[--sc->vsc_seen_n];
+		if (sc->vsc_seen_next >= sc->vsc_seen_n)
+			sc->vsc_seen_next = 0;
+		break;
+	}
 	bm = vtgpu_blob_map_find(sc, cmd->resource_id);
 	if (bm != NULL) {
 		EPRINTLN("vtgpu: unref res=%u releasing blob map gpa=0x%lx "
@@ -1588,10 +1604,17 @@ vtgpu_cmd_set_scanout(struct vtgpu_softc *sc, struct vqueue_info *vq,
 				seen = true;
 				break;
 			}
-		if (!seen && cmd->resource_id != 0 &&
-		    sc->vsc_seen_n < nitems(sc->vsc_seen_scanout))
-			sc->vsc_seen_scanout[sc->vsc_seen_n++] =
-			    cmd->resource_id;
+		if (!seen && cmd->resource_id != 0) {
+			if (sc->vsc_seen_n < nitems(sc->vsc_seen_scanout)) {
+				sc->vsc_seen_scanout[sc->vsc_seen_n++] =
+				    cmd->resource_id;
+			} else {
+				sc->vsc_seen_scanout[sc->vsc_seen_next] =
+				    cmd->resource_id;
+				sc->vsc_seen_next = (sc->vsc_seen_next + 1) %
+				    nitems(sc->vsc_seen_scanout);
+			}
+		}
 
 		sc->vsc_scanout_res = cmd->resource_id;
 		sc->vsc_scanout_w = cmd->r.width;
