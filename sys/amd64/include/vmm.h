@@ -198,6 +198,7 @@ DECLARE_VMMOPS_FUNC(void, vlapic_cleanup, (struct vlapic *vlapic));
 DECLARE_VMMOPS_FUNC(int, vcpu_snapshot, (void *vcpui,
     struct vm_snapshot_meta *meta));
 DECLARE_VMMOPS_FUNC(int, restore_tsc, (void *vcpui, uint64_t now));
+DECLARE_VMMOPS_FUNC(int, nested_exit, (void *vcpui, struct vm_exit *vme));
 
 struct vmm_ops {
 	vmmops_modinit_t	modinit;	/* module wide initialization */
@@ -224,6 +225,9 @@ struct vmm_ops {
 	/* checkpoint operations */
 	vmmops_vcpu_snapshot_t	vcpu_snapshot;
 	vmmops_restore_tsc_t	restore_tsc;
+
+	/* nested virtualization */
+	vmmops_nested_exit_t	nested_exit;
 };
 
 extern const struct vmm_ops vmm_ops_intel;
@@ -535,6 +539,7 @@ enum vm_exitcode {
 	VM_EXITCODE_BPT,
 	VM_EXITCODE_IPI,
 	VM_EXITCODE_DB,
+	VM_EXITCODE_NESTED,
 	VM_EXITCODE_MAX
 };
 
