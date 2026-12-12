@@ -35,6 +35,7 @@
 #define SVM_MSR_BITMAP_SIZE	(2 * PAGE_SIZE)
 
 struct svm_softc;
+struct svm_nested;
 
 struct dbg {
 	uint32_t	rflags_tf;   /* saved RFLAGS.TF value when single-stepping a vcpu */
@@ -62,6 +63,7 @@ struct svm_vcpu {
 	int		vcpuid;
 	struct dbg	dbg;
 	int		caps;	 /* optional vm capabilities */
+	struct svm_nested *nested; /* SVM exposed to the guest, or NULL */
 };
 
 /*
@@ -72,6 +74,7 @@ struct svm_softc {
 	uint8_t		*iopm_bitmap;    /* shared by all vcpus */
 	uint8_t		*msr_bitmap;    /* shared by all vcpus */
 	struct vm	*vm;
+	bool		nested;		/* guest may use SVM itself */
 };
 
 #define	SVM_CTR0(vcpu, format)						\

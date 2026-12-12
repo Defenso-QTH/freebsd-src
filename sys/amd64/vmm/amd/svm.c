@@ -69,6 +69,7 @@
 #include "svm.h"
 #include "svm_softc.h"
 #include "svm_msr.h"
+#include "svm_nested.h"
 #include "npt.h"
 #include "io/ppt.h"
 
@@ -271,6 +272,7 @@ svm_modinit(int ipinum)
 
 	svm_msr_init();
 	svm_npt_init(ipinum);
+	svm_nested_modinit(svm_feature);
 
 	/* Enable SVM on all CPUs */
 	hsave = kmem_malloc((mp_maxid + 1) * PAGE_SIZE, M_WAITOK | M_ZERO);
@@ -605,6 +607,7 @@ svm_init(struct vm *vm, pmap_t pmap)
 
 	svm_sc->vm = vm;
 	svm_sc->nptp = vtophys(pmap->pm_pmltop);
+	svm_sc->nested = svm_nested_vm_enabled();
 
 	/*
 	 * Intercept read and write accesses to all MSRs.
@@ -633,8 +636,11 @@ svm_init(struct vm *vm, pmap_t pmap)
 
 	/*
 	 * Intercept writes to make sure that the EFER_SVM bit is not cleared.
+	 * A guest that may use SVM must see the EFER.SVME it set, not the one
+	 * the processor needs: intercept reads too.
 	 */
-	svm_msr_rd_ok(svm_sc->msr_bitmap, MSR_EFER);
+	if (!svm_sc->nested)
+		svm_msr_rd_ok(svm_sc->msr_bitmap, MSR_EFER);
 
 	/* Intercept access to all I/O ports. */
 	memset(svm_sc->iopm_bitmap, 0xFF, SVM_IO_BITMAP_SIZE);
@@ -660,6 +666,8 @@ svm_vcpu_init(void *vmi, struct vcpu *vcpu1, int vcpuid)
 	vmcb_init(sc, vcpu, vtophys(sc->iopm_bitmap), vtophys(sc->msr_bitmap),
 	    sc->nptp);
 	svm_msr_guest_init(sc, vcpu);
+	if (sc->nested)
+		svm_nested_vcpu_init(sc, vcpu);
 	return (vcpu);
 }
 
@@ -999,6 +1007,10 @@ svm_update_virqinfo(struct svm_vcpu *vcpu)
 	struct vlapic *vlapic;
 	struct vmcb_ctrl *ctrl;
 
+	/* While L2 runs, V_TPR and the virtual interrupt are L1's business. */
+	if (svm_nested_guest_mode(vcpu))
+		return;
+
 	vlapic = vm_lapic(vcpu->vcpu);
 	ctrl = svm_get_vmcb_ctrl(vcpu);
 
@@ -1226,6 +1238,8 @@ svm_write_efer(struct svm_softc *sc, struct svm_vcpu *vcpu, uint64_t newval,
 
 	error = svm_setreg(vcpu, VM_REG_GUEST_EFER, newval);
 	KASSERT(error == 0, ("%s: error %d updating efer", __func__, error));
+	if (vcpu->nested != NULL)
+		svm_nested_write_efer(vcpu, newval);
 	return (0);
 gpf:
 	vm_inject_gp(vcpu->vcpu);
@@ -1238,7 +1252,9 @@ emulate_wrmsr(struct svm_softc *sc, struct svm_vcpu *vcpu, u_int num,
 {
 	int error;
 
-	if (lapic_msr(num))
+	if (vcpu->nested != NULL && svm_nested_wrmsr(vcpu, num, val) == 0)
+		error = 0;
+	else if (lapic_msr(num))
 		error = lapic_wrmsr(vcpu->vcpu, num, val, retu);
 	else if (num == MSR_EFER)
 		error = svm_write_efer(sc, vcpu, val, retu);
@@ -1256,7 +1272,9 @@ emulate_rdmsr(struct svm_vcpu *vcpu, u_int num, bool *retu)
 	uint64_t result;
 	int error;
 
-	if (lapic_msr(num))
+	if (vcpu->nested != NULL && svm_nested_rdmsr(vcpu, num, &result) == 0)
+		error = 0;
+	else if (lapic_msr(num))
 		error = lapic_rdmsr(vcpu->vcpu, num, &result, retu);
 	else
 		error = svm_rdmsr(vcpu, num, &result, retu);
@@ -1373,6 +1391,18 @@ svm_vmexit(struct svm_softc *svm_sc, struct svm_vcpu *vcpu,
 	vmexit->inst_length = nrip_valid(code) ? ctrl->nrip - state->rip : 0;
 
 	vmm_stat_incr(vcpu->vcpu, VMEXIT_COUNT, 1);
+
+	/* Exits of a nested guest go to the guest hypervisor if it wants. */
+	if (svm_nested_guest_mode(vcpu)) {
+		switch (svm_nested_l2_exit(vcpu, vmexit, code, info1, info2)) {
+		case SVM_NESTED_SWITCHED:
+			return (1);
+		case SVM_NESTED_DEFER:
+			return (0);
+		default:
+			break;
+		}
+	}
 
 	/*
 	 * #VMEXIT(INVALID) needs to be handled early because the VMCB is
@@ -1592,14 +1622,18 @@ svm_vmexit(struct svm_softc *svm_sc, struct svm_vcpu *vcpu,
 		break;
 	case VMCB_EXIT_CPUID:
 		vmm_stat_incr(vcpu->vcpu, VMEXIT_CPUID, 1);
+		eax = state->rax;
 		handled = x86_emulate_cpuid(vcpu->vcpu,
 		    &state->rax, &ctx->sctx_rbx, &ctx->sctx_rcx,
 		    &ctx->sctx_rdx);
+		if (vcpu->nested != NULL && !svm_nested_guest_mode(vcpu))
+			svm_nested_cpuid(vcpu, eax, &state->rax,
+			    &ctx->sctx_rbx, &ctx->sctx_rcx, &ctx->sctx_rdx);
 		break;
 	case VMCB_EXIT_HLT:
 		vmm_stat_incr(vcpu->vcpu, VMEXIT_HLT, 1);
 		vmexit->exitcode = VM_EXITCODE_HLT;
-		vmexit->u.hlt.rflags = state->rflags;
+		vmexit->u.hlt.rflags = svm_nested_intr_rflags(vcpu);
 		break;
 	case VMCB_EXIT_PAUSE:
 		vmexit->exitcode = VM_EXITCODE_PAUSE;
@@ -1670,16 +1704,29 @@ svm_vmexit(struct svm_softc *svm_sc, struct svm_vcpu *vcpu,
 		}
 		break;
 	}
-	case VMCB_EXIT_SHUTDOWN:
 	case VMCB_EXIT_VMRUN:
-	case VMCB_EXIT_VMMCALL:
 	case VMCB_EXIT_VMLOAD:
 	case VMCB_EXIT_VMSAVE:
 	case VMCB_EXIT_STGI:
 	case VMCB_EXIT_CLGI:
 	case VMCB_EXIT_SKINIT:
-	case VMCB_EXIT_ICEBP:
 	case VMCB_EXIT_INVLPGA:
+		if (vcpu->nested != NULL && !svm_nested_guest_mode(vcpu)) {
+			switch (svm_nested_insn(vcpu, vmexit, code)) {
+			case SVM_NESTED_SWITCHED:
+				return (1);
+			case SVM_NESTED_DEFER:
+				return (0);
+			default:
+				handled = 1;
+				break;
+			}
+			break;
+		}
+		/* FALLTHROUGH */
+	case VMCB_EXIT_SHUTDOWN:
+	case VMCB_EXIT_VMMCALL:
+	case VMCB_EXIT_ICEBP:
 		vm_inject_ud(vcpu->vcpu);
 		handled = 1;
 		break;
@@ -1738,9 +1785,10 @@ svm_inj_intinfo(struct svm_softc *svm_sc, struct svm_vcpu *vcpu)
 }
 
 /*
- * Inject event to virtual cpu.
+ * Inject event to virtual cpu.  Returns true if a nested guest's run ended
+ * and the guest hypervisor became current instead.
  */
-static void
+static bool
 svm_inj_interrupts(struct svm_softc *sc, struct svm_vcpu *vcpu,
     struct vlapic *vlapic)
 {
@@ -1751,8 +1799,11 @@ svm_inj_interrupts(struct svm_softc *sc, struct svm_vcpu *vcpu,
 	int extint_pending;
 
 	if (vcpu->caps & (1 << VM_CAP_MASK_HWINTR)) {
-		return;
+		return (false);
 	}
+
+	if (svm_nested_guest_mode(vcpu))
+		return (svm_nested_inj_events(vcpu, vlapic));
 
 	state = svm_get_vmcb_state(vcpu);
 	ctrl  = svm_get_vmcb_ctrl(vcpu);
@@ -1776,6 +1827,13 @@ svm_inj_interrupts(struct svm_softc *sc, struct svm_vcpu *vcpu,
 	 * by the hypervisor (e.g. #PF during instruction emulation).
 	 */
 	svm_inj_intinfo(sc, vcpu);
+
+	/*
+	 * A guest hypervisor that cleared GIF gets its interrupts and NMIs
+	 * after STGI, which exits.
+	 */
+	if (!svm_nested_gif(vcpu))
+		goto done;
 
 	/* NMI event has priority over interrupts. */
 	if (vm_nmi_pending(vcpu->vcpu)) {
@@ -1921,6 +1979,7 @@ done:
 	} else {
 		disable_intr_window_exiting(vcpu);
 	}
+	return (false);
 }
 
 static __inline void
@@ -2176,6 +2235,11 @@ svm_run(void *vcpui, register_t rip, pmap_t pmap, struct vm_eventinfo *evinfo)
 	state->rip = rip;
 
 	do {
+		/* A nested VMRUN or #VMEXIT changes the current VMCB. */
+		state = svm_get_vmcb_state(vcpu);
+		ctrl = svm_get_vmcb_ctrl(vcpu);
+		vmcb_pa = vcpu->vmcb_pa;
+
 		/*
 		 * Disable global interrupts to guarantee atomicity during
 		 * loading of guest state. This includes not only the state
@@ -2225,7 +2289,12 @@ svm_run(void *vcpui, register_t rip, pmap_t pmap, struct vm_eventinfo *evinfo)
 		 */
 		ldt_sel = sldt();
 
-		svm_inj_interrupts(svm_sc, vcpu, vlapic);
+		if (svm_inj_interrupts(svm_sc, vcpu, vlapic)) {
+			(void)svm_inj_interrupts(svm_sc, vcpu, vlapic);
+			state = svm_get_vmcb_state(vcpu);
+			ctrl = svm_get_vmcb_ctrl(vcpu);
+			vmcb_pa = vcpu->vmcb_pa;
+		}
 
 		/*
 		 * Check the pmap generation and the ASID generation to
@@ -2275,6 +2344,8 @@ svm_vcpu_cleanup(void *vcpui)
 {
 	struct svm_vcpu *vcpu = vcpui;
 
+	if (vcpu->nested != NULL)
+		svm_nested_vcpu_cleanup(vcpu);
 	free(vcpu->vmcb, M_SVM);
 	free(vcpu, M_SVM);
 }
@@ -2622,6 +2693,12 @@ svm_vcpu_snapshot(void *vcpui, struct vm_snapshot_meta *meta)
 	vcpu = vcpui;
 	err = 0;
 
+	if (vcpu->nested != NULL) {
+		printf("%s: %s%d: nested SVM state cannot be saved\n",
+		    __func__, vm_name(vcpu->sc->vm), vcpu->vcpuid);
+		return (EOPNOTSUPP);
+	}
+
 	running = vcpu_is_running(vcpu->vcpu, &hostcpu);
 	if (running && hostcpu != curcpu) {
 		printf("%s: %s%d is running", __func__, vm_name(vcpu->sc->vm),
@@ -2851,4 +2928,5 @@ const struct vmm_ops vmm_ops_amd = {
 	.vcpu_snapshot	= svm_vcpu_snapshot,
 	.restore_tsc	= svm_restore_tsc,
 #endif
+	.nested_exit	= svm_nested_exit,
 };

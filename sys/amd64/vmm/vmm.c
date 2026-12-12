@@ -153,6 +153,7 @@ DEFINE_VMMOPS_IFUNC(int, vcpu_snapshot, (void *vcpui,
     struct vm_snapshot_meta *meta))
 DEFINE_VMMOPS_IFUNC(int, restore_tsc, (void *vcpui, uint64_t now))
 #endif
+DEFINE_VMMOPS_IFUNC(int, nested_exit, (void *vcpui, struct vm_exit *vme))
 
 SDT_PROVIDER_DEFINE(vmm);
 
@@ -1207,6 +1208,15 @@ restart:
 			break;
 		case VM_EXITCODE_DB:
 			error = vm_handle_db(vcpu, vme, &retu);
+			break;
+		case VM_EXITCODE_NESTED:
+			/*
+			 * Nested virtualization work that needs guest memory
+			 * and so cannot be done in the critical section.
+			 */
+			error = vmmops_nested_exit(vcpu->cookie, vme);
+			if (error == 0 && vme->exitcode != VM_EXITCODE_NESTED)
+				retu = true;
 			break;
 		case VM_EXITCODE_MONITOR:
 		case VM_EXITCODE_MWAIT:
