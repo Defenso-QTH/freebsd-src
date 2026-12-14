@@ -74,6 +74,7 @@ enum vm_cpuid_capability {
 	VCC_NO_EXECUTE,
 	VCC_FFXSR,
 	VCC_TCE,
+	VCC_AUTOIBRS,
 	VCC_LAST
 };
 
