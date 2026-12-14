@@ -93,12 +93,12 @@ SYSCTL_INT(_hw_vmm_svm, OID_AUTO, nested_debug, CTLFLAG_RWTUN, &nested_debug,
 
 static MALLOC_DEFINE(M_SVM_NESTED, "svm-nested", "nested svm");
 
-static VMM_STAT_AMD(NESTED_VMRUN, "nested VMRUNs into L2");
-static VMM_STAT_AMD(NESTED_VMRUN_FAIL, "nested VMRUNs that failed checks");
-static VMM_STAT_AMD(NESTED_VMEXIT, "#VMEXITs from L2 to L1");
-static VMM_STAT_AMD(NESTED_VMEXIT_INTR, "#VMEXITs to L1 for its interrupts");
-static VMM_STAT_AMD(NESTED_L2_HOST, "exits of L2 handled by bhyve");
-static VMM_STAT_AMD(NESTED_DEFER, "nested exits finished outside the "
+static VMM_STAT_AMD(NESTED_VMRUN, "nested: VMRUNs into L2");
+static VMM_STAT_AMD(NESTED_VMRUN_FAIL, "nested: VMRUNs that failed checks");
+static VMM_STAT_AMD(NESTED_VMEXIT, "nested: #VMEXITs from L2 to L1");
+static VMM_STAT_AMD(NESTED_VMEXIT_INTR, "nested: #VMEXITs to L1 for its interrupts");
+static VMM_STAT_AMD(NESTED_L2_HOST, "nested: exits of L2 handled by bhyve");
+static VMM_STAT_AMD(NESTED_DEFER, "nested: exits finished outside the "
     "critical section");
 
 /* Exit codes not named in vmcb.h. */
