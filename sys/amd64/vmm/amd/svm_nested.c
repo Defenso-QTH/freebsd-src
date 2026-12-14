@@ -112,8 +112,6 @@ static VMM_STAT_AMD(NESTED_DEFER, "nested exits finished outside the "
 #define	NESTED_SVM_FLUSH_BY_ASID BIT(6)
 #define	NESTED_SVM_DECODE_ASSIST BIT(7)
 
-#define	NESTED_EFER_MBZ		0xFFFFFFFFFFFF0200UL
-
 static uint32_t nested_features;
 static uint32_t nested_nasid;
 
@@ -612,7 +610,11 @@ nested_defer(struct vm_exit *vmexit, uint64_t code)
 	return (SVM_NESTED_DEFER);
 }
 
-/* APMv2 "Canonicalization and Consistency Checks". */
+/*
+ * APMv2 "Canonicalization and Consistency Checks".  Reserved EFER bits are
+ * left to the processor, which checks them against what it implements when
+ * it runs L2's VMCB.
+ */
 static bool
 nested_vmcb12_valid(struct svm_vcpu *vcpu, const struct vmcb_state *s,
     const struct vmcb_ctrl *c)
@@ -626,8 +628,6 @@ nested_vmcb12_valid(struct svm_vcpu *vcpu, const struct vmcb_state *s,
 	if ((s->cr0 >> 32) != 0 || (s->cr3 >> 52) != 0 || (s->cr4 >> 32) != 0)
 		return (false);
 	if ((s->dr6 >> 32) != 0 || (s->dr7 >> 32) != 0)
-		return (false);
-	if ((s->efer & NESTED_EFER_MBZ) != 0)
 		return (false);
 	if ((s->efer & EFER_LME) != 0 && (s->cr0 & CR0_PG) != 0) {
 		if ((s->cr4 & CR4_PAE) == 0 || (s->cr0 & CR0_PE) == 0)
