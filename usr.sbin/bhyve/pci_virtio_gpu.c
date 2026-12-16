@@ -3212,9 +3212,8 @@ vtgpu_add_shm_cap(struct pci_devinst *pi, uint8_t bar, uint8_t shmid,
 static int
 vtgpu_hostvis_setup(struct vtgpu_softc *sc, struct pci_devinst *pi)
 {
-	if (pci_emul_alloc_bar(pi, VTGPU_HOSTVIS_BAR, PCIBAR_MEM64,
-	    VTGPU_HOSTVIS_SZ) != 0)
-		return (1);
+	pci_emul_alloc_bar(pi, VTGPU_HOSTVIS_BAR, PCIBAR_MEM64,
+	    VTGPU_HOSTVIS_SZ);
 	sc->vsc_hostvis_base = vm_create_devmem(pi->pi_vmctx,
 	    VM_VIRTIO_GPU_HOSTVIS, "vtgpu-hostvis", VTGPU_HOSTVIS_SZ);
 	if (sc->vsc_hostvis_base == NULL ||
@@ -3464,9 +3463,8 @@ vtgpu_modern_barwrite(struct pci_devinst *pi, int baridx, uint64_t offset,
 static int
 vtgpu_modern_setup(struct pci_devinst *pi)
 {
-	if (pci_emul_alloc_bar(pi, VTGPU_MODERN_BAR, PCIBAR_MEM64,
-	    VTGPU_MODERN_BAR_SZ) != 0)
-		return (1);
+	pci_emul_alloc_bar(pi, VTGPU_MODERN_BAR, PCIBAR_MEM64,
+	    VTGPU_MODERN_BAR_SZ);
 
 	vtgpu_add_cap(pi, VTGPU_CAP_COMMON_CFG, VTGPU_MODERN_BAR,
 	    VTGPU_OFF_COMMON, VTGPU_REGION_LEN, 0, false);
