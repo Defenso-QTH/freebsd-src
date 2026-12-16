@@ -317,6 +317,23 @@ tpm_crb_mmiocpy(void *const dst, void *const src, const int size)
 	return (0);
 }
 
+/*
+ * Drop a write that the CRB does not implement, as hardware does, and warn
+ * once per register so that the log names every register a guest writes.
+ */
+static void
+tpm_crb_drop_write(struct tpm_crb *const crb, const uint64_t off,
+    const uint64_t addr, const int size, const char *const why)
+{
+	const uint32_t bit = 1u << (off >> 2);
+
+	if ((crb->warned_regs & bit) == 0) {
+		crb->warned_regs |= bit;
+		warnx("%s: ignoring %s @ %16lx [size = %d]", __func__, why,
+		    addr, size);
+	}
+}
+
 static int
 tpm_crb_mem_handler(struct vcpu *vcpu __unused, const int dir,
     const uint64_t addr, const int size, uint64_t *const val, void *const arg1,
@@ -368,8 +385,11 @@ tpm_crb_mem_handler(struct vcpu *vcpu __unused, const int dir,
 		case offsetof(struct tpm_crb_regs, loc_ctrl): {
 			union tpm_crb_reg_loc_ctrl loc_ctrl;
 
-			if ((size_t)size > sizeof(loc_ctrl))
-				goto err_out;
+			if ((size_t)size > sizeof(loc_ctrl)) {
+				tpm_crb_drop_write(crb, off, addr, size,
+				    "write wider than the register");
+				break;
+			}
 
 			*val = *val << shift;
 			tpm_crb_mmiocpy(&loc_ctrl, val, size);
@@ -387,8 +407,11 @@ tpm_crb_mem_handler(struct vcpu *vcpu __unused, const int dir,
 		case offsetof(struct tpm_crb_regs, ctrl_req): {
 			union tpm_crb_reg_ctrl_req req;
 
-			if ((size_t)size > sizeof(req))
-				goto err_out;
+			if ((size_t)size > sizeof(req)) {
+				tpm_crb_drop_write(crb, off, addr, size,
+				    "write wider than the register");
+				break;
+			}
 
 			*val = *val << shift;
 			tpm_crb_mmiocpy(&req, val, size);
@@ -404,8 +427,11 @@ tpm_crb_mem_handler(struct vcpu *vcpu __unused, const int dir,
 		case offsetof(struct tpm_crb_regs, ctrl_cancel): {
 			union tpm_crb_reg_ctrl_cancel cancel;
 
-			if ((size_t)size > sizeof(cancel))
-				goto err_out;
+			if ((size_t)size > sizeof(cancel)) {
+				tpm_crb_drop_write(crb, off, addr, size,
+				    "write wider than the register");
+				break;
+			}
 
 			tpm_crb_mmiocpy(&cancel, val, size);
 			if (cancel.cancel != 0) {
@@ -423,8 +449,11 @@ tpm_crb_mem_handler(struct vcpu *vcpu __unused, const int dir,
 		case offsetof(struct tpm_crb_regs, ctrl_start): {
 			union tpm_crb_reg_ctrl_start start;
 
-			if ((size_t)size > sizeof(start))
-				goto err_out;
+			if ((size_t)size > sizeof(start)) {
+				tpm_crb_drop_write(crb, off, addr, size,
+				    "write wider than the register");
+				break;
+			}
 
 			*val = *val << shift;
 
@@ -476,12 +505,8 @@ tpm_crb_mem_handler(struct vcpu *vcpu __unused, const int dir,
 				error = EINVAL;
 				goto err_out;
 			}
-			if ((crb->warned_regs & (1u << (off >> 2))) == 0) {
-				crb->warned_regs |= 1u << (off >> 2);
-				warnx("%s: ignoring write to unimplemented "
-				    "register @ %16lx [size = %d]", __func__,
-				    addr, size);
-			}
+			tpm_crb_drop_write(crb, off, addr, size,
+			    "write to unimplemented register");
 			break;
 		}
 	}
