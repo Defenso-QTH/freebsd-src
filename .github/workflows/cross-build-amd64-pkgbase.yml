@@ -2,7 +2,7 @@ name: Cross-build amd64 pkgbase
 
 on:
   push:
-    branches: [ '15.1-build']
+    branches: [ 'base-ci' ]
 
 permissions:
   contents: read
