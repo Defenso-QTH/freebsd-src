@@ -28,12 +28,16 @@ jobs:
           # stack-protector __stack_chk_guard load via the GOT
           # (R_X86_64_REX_GOTPCRELX), which the in-kernel module linker
           # cannot resolve -> unloadable modules (e.g. zfs.ko). clang-19
-          # (what FreeBSD 15 ships natively) does not.  No CFLAGS workaround
-          # fixes clang-18; the fix is to build with clang-19.
+          # does not.  No CFLAGS workaround fixes clang-18.
+          # 15.2 imports LLVM 21.1.8, and clang-19 rejects its libc++
+          # headers (explicit(bool), template lambdas: "C++20 extension"
+          # under -Werror in lib/libdevdctl).  Build with clang-21, the
+          # compiler 15.2 ships, from apt.llvm.org: Ubuntu 24.04 has no
+          # clang-21 package.
           - os: ubuntu-24.04
-            compiler: clang-19
-            cross-bindir: /usr/lib/llvm-19/bin
-            pkgs: bmake libarchive-dev clang-19 lld-19
+            compiler: clang-21
+            cross-bindir: /usr/lib/llvm-21/bin
+            pkgs: bmake libarchive-dev clang-21 lld-21
           - target_arch: amd64
             target: amd64
     steps:
@@ -41,6 +45,11 @@ jobs:
       - name: install packages (Ubuntu)
         if: runner.os == 'Linux'
         run: |
+          # clang-21 and lld-21 come from LLVM's own apt repository.
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | \
+              sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc >/dev/null
+          echo "deb http://apt.llvm.org/$(lsb_release -cs)/ llvm-toolchain-$(lsb_release -cs)-21 main" | \
+              sudo tee /etc/apt/sources.list.d/llvm-21.list
           sudo apt-get update --quiet || true
           sudo apt-get -yq --no-install-suggests --no-install-recommends install ${{ matrix.pkgs }}
       - name: create environment
