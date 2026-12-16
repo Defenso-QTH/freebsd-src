@@ -93,13 +93,13 @@ jobs:
         uses: actions/cache@v4
         with:
           path: virgl-sysroot
-          key: virglrenderer-fbsd15-1.2.0-venus-2
+          key: virglrenderer-fbsd15.2-1.2.0-venus-2
 
       - name: stage stock virglrenderer (FreeBSD VM — cold cache only)
         if: steps.virgl-cache.outputs.cache-hit != 'true'
         uses: vmactions/freebsd-vm@v1
         with:
-          release: "15.1"
+          release: "15.2"
           usesh: true
           copyback: true
           run: |
