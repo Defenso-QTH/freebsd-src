@@ -341,7 +341,7 @@ tpm_crb_mem_handler(struct vcpu *vcpu __unused, const int dir,
 {
 	struct tpm_crb *crb;
 	uint8_t *ptr;
-	uint64_t off, shift;
+	uint64_t off;
 	int error = 0;
 
 	if ((addr & (size - 1)) != 0) {
@@ -373,7 +373,6 @@ tpm_crb_mem_handler(struct vcpu *vcpu __unused, const int dir,
 	if (off + size > TPM_CRB_REGS_SIZE)
 		return (EINVAL);
 
-	shift = 8 * (off & 3);
 	ptr = (uint8_t *)&crb->regs + off;
 
 	if (dir == MEM_F_READ) {
@@ -383,7 +382,7 @@ tpm_crb_mem_handler(struct vcpu *vcpu __unused, const int dir,
 	} else {
 		switch (off & ~0x3) {
 		case offsetof(struct tpm_crb_regs, loc_ctrl): {
-			union tpm_crb_reg_loc_ctrl loc_ctrl;
+			union tpm_crb_reg_loc_ctrl loc_ctrl = { .val = 0 };
 
 			if ((size_t)size > sizeof(loc_ctrl)) {
 				tpm_crb_drop_write(crb, off, addr, size,
@@ -391,8 +390,8 @@ tpm_crb_mem_handler(struct vcpu *vcpu __unused, const int dir,
 				break;
 			}
 
-			*val = *val << shift;
-			tpm_crb_mmiocpy(&loc_ctrl, val, size);
+			tpm_crb_mmiocpy((uint8_t *)&loc_ctrl + (off & 3), val,
+			    size);
 
 			if (loc_ctrl.relinquish) {
 				crb->regs.loc_sts.granted = false;
@@ -405,7 +404,7 @@ tpm_crb_mem_handler(struct vcpu *vcpu __unused, const int dir,
 			break;
 		}
 		case offsetof(struct tpm_crb_regs, ctrl_req): {
-			union tpm_crb_reg_ctrl_req req;
+			union tpm_crb_reg_ctrl_req req = { .val = 0 };
 
 			if ((size_t)size > sizeof(req)) {
 				tpm_crb_drop_write(crb, off, addr, size,
@@ -413,8 +412,7 @@ tpm_crb_mem_handler(struct vcpu *vcpu __unused, const int dir,
 				break;
 			}
 
-			*val = *val << shift;
-			tpm_crb_mmiocpy(&req, val, size);
+			tpm_crb_mmiocpy((uint8_t *)&req + (off & 3), val, size);
 
 			if (req.cmd_ready && !req.go_idle) {
 				crb->regs.ctrl_sts.tpm_idle = false;
@@ -425,7 +423,7 @@ tpm_crb_mem_handler(struct vcpu *vcpu __unused, const int dir,
 			break;
 		}
 		case offsetof(struct tpm_crb_regs, ctrl_cancel): {
-			union tpm_crb_reg_ctrl_cancel cancel;
+			union tpm_crb_reg_ctrl_cancel cancel = { .val = 0 };
 
 			if ((size_t)size > sizeof(cancel)) {
 				tpm_crb_drop_write(crb, off, addr, size,
@@ -433,7 +431,8 @@ tpm_crb_mem_handler(struct vcpu *vcpu __unused, const int dir,
 				break;
 			}
 
-			tpm_crb_mmiocpy(&cancel, val, size);
+			tpm_crb_mmiocpy((uint8_t *)&cancel + (off & 3), val,
+			    size);
 			if (cancel.cancel != 0) {
 				/* TODO: cancel the tpm command */
 				warnx(
@@ -447,7 +446,7 @@ tpm_crb_mem_handler(struct vcpu *vcpu __unused, const int dir,
 			break;
 
 		case offsetof(struct tpm_crb_regs, ctrl_start): {
-			union tpm_crb_reg_ctrl_start start;
+			union tpm_crb_reg_ctrl_start start = { .val = 0 };
 
 			if ((size_t)size > sizeof(start)) {
 				tpm_crb_drop_write(crb, off, addr, size,
@@ -455,10 +454,9 @@ tpm_crb_mem_handler(struct vcpu *vcpu __unused, const int dir,
 				break;
 			}
 
-			*val = *val << shift;
-
 			pthread_mutex_lock(&crb->mutex);
-			tpm_crb_mmiocpy(&start, val, size);
+			tpm_crb_mmiocpy((uint8_t *)&start + (off & 3), val,
+			    size);
 
 			if (!start.start || crb->regs.ctrl_start.start) {
 				pthread_mutex_unlock(&crb->mutex);
