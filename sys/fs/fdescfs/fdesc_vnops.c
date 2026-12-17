@@ -47,6 +47,7 @@
 #include <sys/mutex.h>
 #include <sys/malloc.h>
 #include <sys/file.h>	/* Must come after sys/malloc.h */
+#include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/namei.h>
 #include <sys/proc.h>
@@ -435,12 +436,71 @@ bad:
 }
 
 static int
+fdesc_open_shm(struct vop_open_args *ap, int fd)
+{
+	struct vnode *vp = ap->a_vp;
+	struct thread *td = ap->a_td;
+	struct file *fp, *nfp;
+	struct filecaps fcaps;
+	int error, fmode, locked;
+	uint8_t fflags;
+
+	error = fget_cap(td, fd, &cap_no_rights, &fflags, &fp, &fcaps);
+	if (error != 0)
+		return (error);
+
+	/*
+	 * Re-opening would produce a file with full capability rights,
+	 * so leave restricted descriptors to dupfdopen(), which copies
+	 * the rights.  See also the comment in fdesc_lookup().
+	 */
+	if (fp->f_type != DTYPE_SHM || (fflags & UF_RESOLVE_BENEATH) != 0 ||
+	    !filecaps_full(&fcaps)) {
+		error = EJUSTRETURN;
+		goto out;
+	}
+
+	fmode = ap->a_mode & (FREAD | FWRITE);
+	if ((fmode | fp->f_flag) != fp->f_flag) {
+		error = EACCES;
+		goto out;
+	}
+
+	nfp = ap->a_fp;
+	finit(nfp, (nfp->f_flag & ~(FREAD | FWRITE)) | fmode, DTYPE_SHM,
+	    shm_hold(fp->f_data), &shm_ops);
+	error = ENXIO;
+out:
+	filecaps_free(&fcaps);
+	/*
+	 * fdrop() may release the last reference to an arbitrary file if
+	 * the descriptor is closed concurrently, so do not hold our vnode
+	 * lock across it.  See fdesc_access().  The vnode may be reclaimed
+	 * meanwhile, so the caller must not use v_data afterwards.
+	 */
+	locked = VOP_ISLOCKED(vp);
+	VOP_UNLOCK(vp);
+	fdrop(fp, td);
+	vn_lock(vp, locked | LK_RETRY);
+	return (error);
+}
+
+static int
 fdesc_open(struct vop_open_args *ap)
 {
 	struct vnode *vp = ap->a_vp;
+	int error, fd;
 
 	if (VTOFDESC(vp)->fd_type == Froot)
 		return (0);
+
+	fd = VTOFDESC(vp)->fd_fd;
+	if ((VFSTOFDESC(vp->v_mount)->flags & FMNT_NODUP) != 0 &&
+	    ap->a_fp != NULL) {
+		error = fdesc_open_shm(ap, fd);
+		if (error != EJUSTRETURN)
+			return (error);
+	}
 
 	/*
 	 * XXX Kludge: set td->td_proc->p_dupfd to contain the value of the file
@@ -450,7 +510,7 @@ fdesc_open(struct vop_open_args *ap)
 	 * Other callers of vn_open or VOP_OPEN will simply report the
 	 * error.
 	 */
-	ap->a_td->td_dupfd = VTOFDESC(vp)->fd_fd;	/* XXX */
+	ap->a_td->td_dupfd = fd;	/* XXX */
 	return (ENODEV);
 }
 
