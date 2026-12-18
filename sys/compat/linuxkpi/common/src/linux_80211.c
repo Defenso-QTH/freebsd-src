@@ -124,6 +124,21 @@ SYSCTL_BOOL(_compat_linuxkpi_80211, OID_AUTO, tkip, CTLFLAG_RDTUN,
     &lkpi_hwcrypto_tkip, 0, "Enable LinuxKPI 802.11 TKIP crypto offload");
 #endif
 
+/*
+ * Debugging knobs: skip the (*set_bitrate_mask)() calls made on every
+ * association and the (*link_sta_rc_update)() calls made when the peer's
+ * bandwidth, NSS or rates change.
+ */
+static bool lkpi_skip_bitrate_mask = false;
+SYSCTL_BOOL(_compat_linuxkpi_80211, OID_AUTO, skip_bitrate_mask, CTLFLAG_RW,
+    &lkpi_skip_bitrate_mask, 0,
+    "Do not call (*set_bitrate_mask)() on association (debugging)");
+
+static bool lkpi_skip_rc_update = false;
+SYSCTL_BOOL(_compat_linuxkpi_80211, OID_AUTO, skip_rc_update, CTLFLAG_RW,
+    &lkpi_skip_rc_update, 0,
+    "Do not call (*link_sta_rc_update)() on peer changes (debugging)");
+
 /* Keep public for as long as header files are using it too. */
 int linuxkpi_debug_80211;
 
@@ -958,7 +973,7 @@ lkpi_sta_sync_from_ni(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 	    updchnctx, rc_changed, (uintmax_t)bss_changed,
 	    sta->deflink.bandwidth, sta->deflink.rx_nss);
 
-	if (rc_changed != 0)
+	if (rc_changed != 0 && !lkpi_skip_rc_update)
 		lkpi_80211_mo_link_sta_rc_update(hw, vif, &sta->deflink, rc_changed);
 
 	return (bss_changed);
@@ -2891,7 +2906,7 @@ lkpi_sta_scan_to_auth(struct ieee80211vap *vap, enum ieee80211_state nstate, int
 	/* RATES */
 	IMPROVE("bss info: not all needs to come now and rates are missing");
 	bss_changed |= lkpi_sta_supp_rates(hw, vif, ni, NULL);
-	if (ieee80211_hw_check(hw, HAS_RATE_CONTROL))
+	if (ieee80211_hw_check(hw, HAS_RATE_CONTROL) && !lkpi_skip_bitrate_mask)
 		lkpi_80211_mo_set_bitrate_mask(hw, vif, &lvif->br_mask);
 	TODO("cfg80211_tid_config WHERE?");
 
@@ -3196,7 +3211,7 @@ lkpi_sta_assoc_to_run(struct ieee80211vap *vap, enum ieee80211_state nstate, int
 	 * .. to be set at the point we go to assoc.
 	 */
 	bss_changed |= lkpi_sta_sync_from_ni(hw, vif, sta, ni, true);
-	if (ieee80211_hw_check(hw, HAS_RATE_CONTROL))
+	if (ieee80211_hw_check(hw, HAS_RATE_CONTROL) && !lkpi_skip_bitrate_mask)
 		lkpi_80211_mo_set_bitrate_mask(hw, vif, &lvif->br_mask);
 
 	error = lkpi_80211_mo_sta_state(hw, vif, lsta, IEEE80211_STA_ASSOC);
