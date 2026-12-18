@@ -149,6 +149,7 @@ static fo_get_seals_t	shm_get_seals;
 static fo_add_seals_t	shm_add_seals;
 static fo_fallocate_t	shm_fallocate;
 static fo_fspacectl_t	shm_fspacectl;
+static fo_reopen_t	shm_reopen;
 
 /* File descriptor operations. */
 const struct fileops shm_ops = {
@@ -171,6 +172,7 @@ const struct fileops shm_ops = {
 	.fo_fallocate = shm_fallocate,
 	.fo_fspacectl = shm_fspacectl,
 	.fo_cmp = file_kcmp_generic,
+	.fo_reopen = shm_reopen,
 	.fo_flags = DFLAG_PASSABLE | DFLAG_SEEKABLE,
 };
 
@@ -2306,6 +2308,20 @@ shm_fallocate(struct file *fp, off_t offset, off_t len, struct thread *td)
 	if (error == ENOMEM)
 		error = ENOSPC;
 	return (error);
+}
+
+/*
+ * Open the object again for an open of /dev/fd/N on a nodup fdescfs mount, so
+ * that the new file has the requested access mode instead of the mode of the
+ * existing descriptor.  fdopen_reopen() checks that the mode is a subset.
+ */
+static int
+shm_reopen(struct file *fp, int fflags, struct file *nfp, struct thread *td)
+{
+
+	finit(nfp, fflags & FMASK, DTYPE_SHM, shm_hold(fp->f_data),
+	    &shm_ops);
+	return (0);
 }
 
 static int

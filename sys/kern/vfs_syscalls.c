@@ -1279,6 +1279,7 @@ openatfp(struct thread *td, int dirfd, const char *path,
 	struct file *fp;
 	struct vnode *vp;
 	struct filecaps *fcaps;
+	struct fdopen_req fdreq, *ofdreq;
 	struct nameidata nd;
 	cap_rights_t rights;
 	int cmode, error, indx;
@@ -1309,9 +1310,12 @@ openatfp(struct thread *td, int dirfd, const char *path,
 	cmode = ((mode & ~pdp->pd_cmask) & ALLPERMS) & ~S_ISTXT;
 	NDINIT_ATRIGHTS(&nd, LOOKUP, FOLLOW | AUDITVNODE1 | WANTIOCTLCAPS,
 	    pathseg, path, dirfd, &rights);
-	td->td_dupfd = -1;		/* XXX check for fdopen */
+	bzero(&fdreq, sizeof(fdreq));
+	ofdreq = td->td_fdopen;
+	td->td_fdopen = &fdreq;		/* XXX check for fdopen */
 	error = vn_open_cred(&nd, &flags, cmode, VN_OPEN_WANTIOCTLCAPS,
 	    td->td_ucred, fp);
+	td->td_fdopen = ofdreq;
 	if (error != 0) {
 		/*
 		 * If the vn_open replaced the method vector, something
@@ -1320,6 +1324,7 @@ openatfp(struct thread *td, int dirfd, const char *path,
 		 */
 		if (error == ENXIO && fp->f_ops != &badfileops) {
 			MPASS((flags & O_PATH) == 0);
+			MPASS(fdreq.fr_fp == NULL);
 			goto success;
 		}
 
@@ -1331,18 +1336,24 @@ openatfp(struct thread *td, int dirfd, const char *path,
 		 * that it ever should.
 		 */
 		if ((nd.ni_resflags & NIRES_STRICTREL) == 0 &&
-		    (error == ENODEV || error == ENXIO) &&
-		    td->td_dupfd >= 0) {
-			MPASS(fpp == NULL);
-			error = dupfdopen(td, fdp, td->td_dupfd, flags, error,
-			    &indx);
-			if (error == 0)
+		    error == ENODEV && fdreq.fr_fp != NULL) {
+			error = fdopen_reopen(&fdreq, flags, fp, td);
+			if (error == 0) {
+				fdopen_release(&fdreq, td);
 				goto success;
+			}
+			if (error == EOPNOTSUPP) {
+				MPASS(fpp == NULL);
+				error = dupfdopen(td, fdp, &fdreq, flags,
+				    &indx);
+				if (error == 0)
+					goto success;
+			}
 		}
-
+		fdopen_release(&fdreq, td);
 		goto bad;
 	}
-	td->td_dupfd = 0;
+	MPASS(fdreq.fr_fp == NULL);
 	NDFREE_PNBUF(&nd);
 	vp = nd.ni_vp;
 
@@ -1405,13 +1416,8 @@ int
 kern_openatfp(struct thread *td, int dirfd, const char *path,
     enum uio_seg pathseg, int flags, int mode, struct file **fpp)
 {
-	int error, old_dupfd;
 
-	old_dupfd = td->td_dupfd;
-	td->td_dupfd = -1;
-	error = openatfp(td, dirfd, path, pathseg, flags, mode, fpp);
-	td->td_dupfd = old_dupfd;
-	return (error);
+	return (openatfp(td, dirfd, path, pathseg, flags, mode, fpp));
 }
 
 #ifdef COMPAT_43
@@ -4943,22 +4949,15 @@ kern_fhopen(struct thread *td, const struct fhandle *u_fhp, int flags)
 	/* Set the flags early so the finit in devfs can pick them up. */
 	fp->f_flag = flags & FMASK;
 
-#ifdef INVARIANTS
-	td->td_dupfd = -1;
-#endif
+	KASSERT(td->td_fdopen == NULL, ("fhopen() inside fdopen()"));
 	error = vn_open_vnode(vp, flags, td->td_ucred, td, fp);
 	if (error != 0) {
 		KASSERT(fp->f_ops == &badfileops,
 		    ("VOP_OPEN in fhopen() set f_ops"));
-		KASSERT(td->td_dupfd < 0,
-		    ("fhopen() encountered fdopen()"));
 
 		vput(vp);
 		goto bad;
 	}
-#ifdef INVARIANTS
-	td->td_dupfd = 0;
-#endif
 	finit_open(fp, vp, flags);
 	VOP_UNLOCK(vp);
 	if ((flags & O_TRUNC) != 0) {

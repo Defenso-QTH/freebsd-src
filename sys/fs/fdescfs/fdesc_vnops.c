@@ -443,15 +443,11 @@ fdesc_open(struct vop_open_args *ap)
 		return (0);
 
 	/*
-	 * XXX Kludge: set td->td_proc->p_dupfd to contain the value of the file
-	 * descriptor being sought for duplication. The error return ensures
-	 * that the vnode for this device will be released by vn_open. Open
-	 * will detect this special error and take the actions in dupfdopen.
-	 * Other callers of vn_open or VOP_OPEN will simply report the
-	 * error.
+	 * Reference the file for open(2), which duplicates it or, on nodup
+	 * mounts, re-opens it if its type supports that.  See fdopen_hold().
 	 */
-	ap->a_td->td_dupfd = VTOFDESC(vp)->fd_fd;	/* XXX */
-	return (ENODEV);
+	return (fdopen_hold(ap->a_td, VTOFDESC(vp)->fd_fd,
+	    (VFSTOFDESC(vp->v_mount)->flags & FMNT_NODUP) != 0));
 }
 
 static int

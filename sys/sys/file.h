@@ -143,6 +143,8 @@ typedef int fo_fspacectl_t(struct file *fp, int cmd,
 typedef int fo_cmp_t(struct file *fp, struct file *fp1, struct thread *td);
 typedef	int fo_fork_t(struct filedesc *fdp, struct file *fp, struct file **fp1,
 		    struct proc *p1, struct thread *td);
+typedef int fo_reopen_t(struct file *fp, int fflags, struct file *nfp,
+		    struct thread *td);
 typedef int fo_spare_t(struct file *fp);
 typedef	int fo_flags_t;
 
@@ -169,7 +171,8 @@ struct fileops {
 	fo_fspacectl_t	*fo_fspacectl;
 	fo_cmp_t	*fo_cmp;
 	fo_fork_t	*fo_fork;
-	fo_spare_t	*fo_spares[8];	/* Spare slots */
+	fo_reopen_t	*fo_reopen;
+	fo_spare_t	*fo_spares[7];	/* Spare slots */
 	fo_flags_t	fo_flags;	/* DFLAG_* below */
 };
 

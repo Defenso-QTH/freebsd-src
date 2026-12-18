@@ -38,7 +38,7 @@
 .\" OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
 .\" SUCH DAMAGE.
 .\"
-.Dd September 6, 2026
+.Dd December 17, 2026
 .Dt FDESCFS 4
 .Os
 .Sh NAME
@@ -72,9 +72,11 @@ The following mount options can be used when mounting
 filesystem:
 .Bl -tag -width linrdlnk
 .It Cm nodup
-For file descriptors referencing vnodes, instead of the
+For file descriptors referencing vnodes or POSIX shared memory objects,
+instead of the
 .Xr dup 2
-semantic described above, implement re-opening of the referenced vnode.
+semantic described above, implement re-opening of the referenced
+vnode or object.
 See below for more details.
 .It Cm linrdlnk
 Report the type of the
@@ -168,6 +170,38 @@ mount with
 option allows one to convert it to a regularly opened file,
 assuming that the current permissions allow the requested
 .Fa mode .
+.Pp
+For
+.Nm
+mounted with the
+.Cm nodup
+option, and file descriptor referencing a POSIX shared memory object
+.Po
+see
+.Xr shm_open 2
+and
+.Xr memfd_create 3
+.Pc ,
+the call:
+.Bd -literal -offset indent
+fd = open("/dev/fd/0", mode);
+.Ed
+.Pp
+returns a new file descriptor referencing the same object, opened with
+the specified
+.Fa mode .
+The
+.Fa mode
+must be a subset of the mode of the existing descriptor.
+This provides the
+.Xr linux 4
+semantic of re-opening a shared memory object read-only through
+.Pa /proc/self/fd .
+Descriptors with restricted capability rights or opened with
+.Dv O_RESOLVE_BENEATH
+keep the
+.Xr dup 2
+semantic.
 .Pp
 .Em "Note:"
 .Pa /dev/fd/0 ,
