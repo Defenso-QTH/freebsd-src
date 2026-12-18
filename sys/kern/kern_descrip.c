@@ -4123,94 +4123,128 @@ done:
 	return (error);
 }
 /*
- * Duplicate the specified descriptor to a free descriptor.
+ * Reference the file at descriptor fd for an open of /dev/fd/N, called from
+ * VOP_OPEN.  Fail with ENODEV, which makes vn_open() release the vnode; the
+ * caller of VOP_OPEN that set td_fdopen then duplicates or re-opens the
+ * referenced file, so the descriptor being replaced meanwhile does not matter.
+ * Other callers of VOP_OPEN only see the error.
  */
 int
-dupfdopen(struct thread *td, struct filedesc *fdp, int dfd, int mode,
-    int openerror, int *indxp)
+fdopen_hold(struct thread *td, int fd, bool reopen)
 {
-	struct filedescent *newfde, *oldfde;
-	struct file *fp;
-	u_long *ioctls;
-	int error, indx;
+	struct filedesc *fdp;
+	struct filedescent *fde;
+	struct fdopen_req *req;
 
-	KASSERT(openerror == ENODEV || openerror == ENXIO,
-	    ("unexpected error %d in %s", openerror, __func__));
+	req = td->td_fdopen;
+	if (req == NULL)
+		return (ENODEV);
+	KASSERT(req->fr_fp == NULL, ("%s: file already held", __func__));
 
-	/*
-	 * If the to-be-dup'd fd number is greater than the allowed number
-	 * of file descriptors, or the fd to be dup'd has already been
-	 * closed, then reject.
-	 */
-	FILEDESC_XLOCK(fdp);
-	if ((fp = fget_noref(fdp, dfd)) == NULL) {
-		FILEDESC_XUNLOCK(fdp);
+	fdp = td->td_proc->p_fd;
+	FILEDESC_SLOCK(fdp);
+	fde = fdeget_noref(fdp, fd);
+	if (fde == NULL || !fhold(fde->fde_file)) {
+		FILEDESC_SUNLOCK(fdp);
 		return (EBADF);
 	}
+	req->fr_fp = fde->fde_file;
+	filecaps_copy(&fde->fde_caps, &req->fr_caps, true);
+	req->fr_flags = fde->fde_flags;
+	FILEDESC_SUNLOCK(fdp);
+	req->fr_fd = fd;
+	req->fr_reopen = reopen;
+	return (ENODEV);
+}
 
+/*
+ * Drop the file referenced by fdopen_hold(), if it was not consumed.
+ */
+void
+fdopen_release(struct fdopen_req *req, struct thread *td)
+{
+
+	if (req->fr_fp == NULL)
+		return;
+	filecaps_free(&req->fr_caps);
+	fdrop(req->fr_fp, td);
+	req->fr_fp = NULL;
+}
+
+/*
+ * Initialize nfp as a new open of the object behind the file referenced by
+ * fdopen_hold(), with access mode taken from mode, if the opener asked for
+ * that and the file type supports it.  Return EOPNOTSUPP if the file is to be
+ * duplicated instead.
+ */
+int
+fdopen_reopen(struct fdopen_req *req, int mode, struct file *nfp,
+    struct thread *td)
+{
+	struct file *fp;
+
+	fp = req->fr_fp;
+	MPASS(fp != NULL);
+
+	/*
+	 * The new file gets full capability rights, so leave restricted
+	 * descriptors to dupfdopen(), which copies the rights.
+	 */
+	if (!req->fr_reopen || fp->f_ops->fo_reopen == NULL ||
+	    (req->fr_flags & UF_RESOLVE_BENEATH) != 0 ||
+	    !filecaps_full(&req->fr_caps))
+		return (EOPNOTSUPP);
+
+	/*
+	 * Check that the mode the file is being opened for is a
+	 * subset of the mode of the existing descriptor.
+	 */
+	if (((mode & (FREAD | FWRITE)) | fp->f_flag) != fp->f_flag)
+		return (EACCES);
+
+	return (fp->f_ops->fo_reopen(fp, mode, nfp, td));
+}
+
+/*
+ * Install the file referenced by fdopen_hold() in a new descriptor, with the
+ * rights and flags the descriptor had.  On success the reference is consumed.
+ */
+int
+dupfdopen(struct thread *td, struct filedesc *fdp, struct fdopen_req *req,
+    int mode, int *indxp)
+{
+	struct filedescent *newfde;
+	struct file *fp;
+	int error, indx;
+
+	fp = req->fr_fp;
+	MPASS(fp != NULL);
+
+	/*
+	 * Check that the mode the file is being opened for is a
+	 * subset of the mode of the existing descriptor.
+	 */
+	if (((mode & (FREAD | FWRITE)) | fp->f_flag) != fp->f_flag)
+		return (EACCES);
+
+	FILEDESC_XLOCK(fdp);
 	error = fdalloc(td, 0, &indx);
 	if (error != 0) {
 		FILEDESC_XUNLOCK(fdp);
 		return (error);
 	}
-
-	/*
-	 * There are two cases of interest here.
-	 *
-	 * For ENODEV simply dup (dfd) to file descriptor (indx) and return.
-	 *
-	 * For ENXIO steal away the file structure from (dfd) and store it in
-	 * (indx).  (dfd) is effectively closed by this operation.
-	 */
-	switch (openerror) {
-	case ENODEV:
-		/*
-		 * Check that the mode the file is being opened for is a
-		 * subset of the mode of the existing descriptor.
-		 */
-		if (((mode & (FREAD|FWRITE)) | fp->f_flag) != fp->f_flag) {
-			fdunused(fdp, indx);
-			FILEDESC_XUNLOCK(fdp);
-			return (EACCES);
-		}
-		if (!fhold(fp)) {
-			fdunused(fdp, indx);
-			FILEDESC_XUNLOCK(fdp);
-			return (EBADF);
-		}
-		newfde = &fdp->fd_ofiles[indx];
-		oldfde = &fdp->fd_ofiles[dfd];
-		ioctls = filecaps_copy_prep(&oldfde->fde_caps);
+	newfde = &fdp->fd_ofiles[indx];
 #ifdef CAPABILITIES
-		seqc_write_begin(&newfde->fde_seqc);
+	seqc_write_begin(&newfde->fde_seqc);
 #endif
-		fde_copy(oldfde, newfde);
-		filecaps_copy_finish(&oldfde->fde_caps, &newfde->fde_caps,
-		    ioctls);
+	newfde->fde_file = fp;
+	newfde->fde_flags = req->fr_flags;
+	filecaps_move(&req->fr_caps, &newfde->fde_caps);
 #ifdef CAPABILITIES
-		seqc_write_end(&newfde->fde_seqc);
+	seqc_write_end(&newfde->fde_seqc);
 #endif
-		break;
-	case ENXIO:
-		/*
-		 * Steal away the file pointer from dfd and stuff it into indx.
-		 */
-		newfde = &fdp->fd_ofiles[indx];
-		oldfde = &fdp->fd_ofiles[dfd];
-#ifdef CAPABILITIES
-		seqc_write_begin(&oldfde->fde_seqc);
-		seqc_write_begin(&newfde->fde_seqc);
-#endif
-		fde_copy(oldfde, newfde);
-		oldfde->fde_file = NULL;
-		fdunused(fdp, dfd);
-#ifdef CAPABILITIES
-		seqc_write_end(&newfde->fde_seqc);
-		seqc_write_end(&oldfde->fde_seqc);
-#endif
-		break;
-	}
 	FILEDESC_XUNLOCK(fdp);
+	req->fr_fp = NULL;
 	*indxp = indx;
 	return (0);
 }
@@ -5833,16 +5867,8 @@ static int
 fdopen(struct cdev *dev, int mode, int type, struct thread *td)
 {
 
-	/*
-	 * XXX Kludge: set curthread->td_dupfd to contain the value of the
-	 * the file descriptor being sought for duplication. The error
-	 * return ensures that the vnode for this device will be released
-	 * by vn_open. Open will detect this special error and take the
-	 * actions in dupfdopen below. Other callers of vn_open or VOP_OPEN
-	 * will simply report the error.
-	 */
-	td->td_dupfd = dev2unit(dev);
-	return (ENODEV);
+	/* See fdopen_hold(). */
+	return (fdopen_hold(td, dev2unit(dev), false));
 }
 
 static struct cdevsw fildesc_cdevsw = {
