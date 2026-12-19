@@ -52,6 +52,7 @@
 #include <sys/limits.h>
 #include <sys/lock.h>
 #include <sys/malloc.h>
+#include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/mutex.h>
 #include <sys/namei.h>
@@ -4123,11 +4124,13 @@ done:
 	return (error);
 }
 /*
- * Duplicate the specified descriptor to a free descriptor.
+ * Duplicate the specified descriptor to a free descriptor.  If nfp is not
+ * NULL, a shared memory object is re-opened as nfp instead, which the caller
+ * installs; *indxp is then left unchanged.
  */
 int
 dupfdopen(struct thread *td, struct filedesc *fdp, int dfd, int mode,
-    int openerror, int *indxp)
+    int openerror, struct file *nfp, int *indxp)
 {
 	struct filedescent *newfde, *oldfde;
 	struct file *fp;
@@ -4146,6 +4149,26 @@ dupfdopen(struct thread *td, struct filedesc *fdp, int dfd, int mode,
 	if ((fp = fget_noref(fdp, dfd)) == NULL) {
 		FILEDESC_XUNLOCK(fdp);
 		return (EBADF);
+	}
+
+	/*
+	 * Re-open a shared memory object with the requested mode, which
+	 * must be a subset of the mode of the existing descriptor.  The new
+	 * file gets full capability rights, so descriptors with restricted
+	 * rights or UF_RESOLVE_BENEATH are duplicated instead.
+	 */
+	oldfde = &fdp->fd_ofiles[dfd];
+	if (openerror == ENODEV && nfp != NULL && fp->f_type == DTYPE_SHM &&
+	    (oldfde->fde_flags & UF_RESOLVE_BENEATH) == 0 &&
+	    filecaps_full(&oldfde->fde_caps)) {
+		error = 0;
+		if (((mode & (FREAD | FWRITE)) | fp->f_flag) != fp->f_flag)
+			error = EACCES;
+		else
+			finit(nfp, mode & FMASK, DTYPE_SHM,
+			    shm_hold(fp->f_data), &shm_ops);
+		FILEDESC_XUNLOCK(fdp);
+		return (error);
 	}
 
 	error = fdalloc(td, 0, &indx);

@@ -1282,6 +1282,7 @@ openatfp(struct thread *td, int dirfd, const char *path,
 	struct nameidata nd;
 	cap_rights_t rights;
 	int cmode, error, indx;
+	bool fdreopen;
 
 	indx = -1;
 	p = td->td_proc;
@@ -1310,8 +1311,11 @@ openatfp(struct thread *td, int dirfd, const char *path,
 	NDINIT_ATRIGHTS(&nd, LOOKUP, FOLLOW | AUDITVNODE1 | WANTIOCTLCAPS,
 	    pathseg, path, dirfd, &rights);
 	td->td_dupfd = -1;		/* XXX check for fdopen */
+	td->td_pflags2 &= ~TDP2_FDREOPEN;
 	error = vn_open_cred(&nd, &flags, cmode, VN_OPEN_WANTIOCTLCAPS,
 	    td->td_ucred, fp);
+	fdreopen = (td->td_pflags2 & TDP2_FDREOPEN) != 0;
+	td->td_pflags2 &= ~TDP2_FDREOPEN;
 	if (error != 0) {
 		/*
 		 * If the vn_open replaced the method vector, something
@@ -1335,7 +1339,7 @@ openatfp(struct thread *td, int dirfd, const char *path,
 		    td->td_dupfd >= 0) {
 			MPASS(fpp == NULL);
 			error = dupfdopen(td, fdp, td->td_dupfd, flags, error,
-			    &indx);
+			    fdreopen ? fp : NULL, &indx);
 			if (error == 0)
 				goto success;
 		}
