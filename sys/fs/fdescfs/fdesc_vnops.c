@@ -448,9 +448,12 @@ fdesc_open(struct vop_open_args *ap)
 	 * that the vnode for this device will be released by vn_open. Open
 	 * will detect this special error and take the actions in dupfdopen.
 	 * Other callers of vn_open or VOP_OPEN will simply report the
-	 * error.
+	 * error.  On nodup mounts, also let open re-open the file instead
+	 * of duplicating it, if the file type allows it.
 	 */
 	ap->a_td->td_dupfd = VTOFDESC(vp)->fd_fd;	/* XXX */
+	if ((VFSTOFDESC(vp->v_mount)->flags & FMNT_NODUP) != 0)
+		ap->a_td->td_pflags2 |= TDP2_FDREOPEN;
 	return (ENODEV);
 }
 

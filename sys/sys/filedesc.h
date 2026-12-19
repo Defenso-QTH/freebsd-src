@@ -253,7 +253,7 @@ int	closef(struct file *fp, struct thread *td);
 void	closef_nothread(struct file *fp);
 int	descrip_check_write_mp(struct filedesc *fdp, struct mount *mp);
 int	dupfdopen(struct thread *td, struct filedesc *fdp, int dfd, int mode,
-	    int openerror, int *indxp);
+	    int openerror, struct file *nfp, int *indxp);
 int	falloc_caps(struct thread *td, struct file **resultfp, int *resultfd,
 	    int flags, struct filecaps *fcaps);
 void	falloc_abort(struct thread *td, struct file *fp);
