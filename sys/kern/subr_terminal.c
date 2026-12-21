@@ -83,6 +83,7 @@ static tsw_close_t	termtty_close;
 static tsw_outwakeup_t	termtty_outwakeup;
 static tsw_ioctl_t	termtty_ioctl;
 static tsw_mmap_t	termtty_mmap;
+static tsw_inwait_t	termtty_inwait;
 
 static struct ttydevsw terminal_tty_class = {
 	.tsw_open	= termtty_open,
@@ -90,6 +91,7 @@ static struct ttydevsw terminal_tty_class = {
 	.tsw_outwakeup	= termtty_outwakeup,
 	.tsw_ioctl	= termtty_ioctl,
 	.tsw_mmap	= termtty_mmap,
+	.tsw_inwait	= termtty_inwait,
 };
 
 /*
@@ -405,6 +407,15 @@ termtty_close(struct tty *tp)
 	struct terminal *tm = tty_softc(tp);
 
 	tm->tm_class->tc_opened(tm, 0);
+}
+
+static void
+termtty_inwait(struct tty *tp)
+{
+	struct terminal *tm = tty_softc(tp);
+
+	if (tm->tm_class->tc_inwait != NULL)
+		tm->tm_class->tc_inwait(tm);
 }
 
 static void
