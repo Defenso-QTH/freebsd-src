@@ -55,6 +55,7 @@ typedef int tsw_mmap_t(struct tty *tp, vm_ooffset_t offset,
 typedef void tsw_pktnotify_t(struct tty *tp, char event);
 typedef void tsw_free_t(void *softc);
 typedef bool tsw_busy_t(struct tty *tp);
+typedef void tsw_inwait_t(struct tty *tp);
 
 struct ttydevsw {
 	unsigned int	tsw_flags;	/* Default TTY flags. */
@@ -77,7 +78,9 @@ struct ttydevsw {
 
 	tsw_busy_t	*tsw_busy;	/* Draining output. */
 
-	void		*tsw_spare[3];	/* For future use. */
+	tsw_inwait_t	*tsw_inwait;	/* Reader waiting for input. */
+
+	void		*tsw_spare[2];	/* For future use. */
 };
 
 static __inline int
@@ -204,6 +207,16 @@ ttydevsw_busy(struct tty *tp)
 	MPASS(!tty_gone(tp));
 
 	return (tp->t_devsw->tsw_busy(tp));
+}
+
+static __inline void
+ttydevsw_inwait(struct tty *tp)
+{
+
+	tty_assert_locked(tp);
+	MPASS(!tty_gone(tp));
+
+	tp->t_devsw->tsw_inwait(tp);
 }
 
 #endif /* !_SYS_TTYDEVSW_H_ */

@@ -165,6 +165,7 @@ typedef int tc_ioctl_t(struct terminal *tm, u_long cmd, caddr_t data,
 typedef int tc_mmap_t(struct terminal *tm, vm_ooffset_t offset,
     vm_paddr_t * paddr, int nprot, vm_memattr_t *memattr);
 typedef void tc_bell_t(struct terminal *tm);
+typedef void tc_inwait_t(struct terminal *tm);
 
 struct terminal_class {
 	/* Terminal emulator. */
@@ -190,6 +191,7 @@ struct terminal_class {
 	tc_ioctl_t	*tc_ioctl;
 	tc_mmap_t	*tc_mmap;
 	tc_bell_t	*tc_bell;
+	tc_inwait_t	*tc_inwait;
 };
 
 struct terminal {
