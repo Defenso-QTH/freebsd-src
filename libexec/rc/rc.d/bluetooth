@@ -295,7 +295,7 @@ bluetooth_start()
 		;;
 	2)
 		[ -z "${rc_quiet}" ] &&
-		    echo "Bluetooth stack for device ${dev} is already set up."
+		    echo 1>&2 "Bluetooth stack for device ${dev} is already set up."
 		;;
 	*)
 		bluetooth_shutdown_stack $dev
