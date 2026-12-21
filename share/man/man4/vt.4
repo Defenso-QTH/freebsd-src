@@ -51,6 +51,7 @@ In
 .Cd kern.vt.fb.default_mode= Ns Ao Ar X Ac Ns x Ns Ao Ar Y Ac
 .Cd kern.vt.fb.modes. Ns Ao Ar connector Ac Ns = Ns Ao Ar X Ac Ns x Ns Ao Ar Y Ac
 .Cd kern.vt.slow_down= Ns Ao Ar delay Ac
+.Cd kern.vt.splash_hold= Ns Ar 1
 .Cd screen.font= Ns Ao Ar X Ac Ns x Ns Ao Ar Y Ac
 .Pp
 In
@@ -282,6 +283,20 @@ Setting
 to a non-zero number will make console output synchronous (ie:
 not dependent on timers and interrupts) and slow it down in proportion
 to the number.
+.It Va kern.vt.splash_hold
+Set to 1 to keep the boot splash screen described in
+.Xr splash 4
+until the console is needed, instead of removing it when
+.Xr init 8
+opens the console.
+Console output is still written to the screen buffer and is shown when the
+splash screen is removed.
+The splash screen is removed when a process waits for input on the
+visible console window, for example a password prompt or
+.Xr getty 8 ,
+when another window is selected, when Escape is pressed, or when the
+variable is set to 0 with
+.Xr sysctl 8 .
 .It Va screen.font
 Set this value to the base name of the desired font file located in
 .Pa /boot/fonts .
