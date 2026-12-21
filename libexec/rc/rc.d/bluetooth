@@ -95,9 +95,12 @@ bluetooth_setup_stack()
 	hook=$1
 	shift
 
-	# Setup HCI
-	ngctl mkpeer ${dev}: hci ${hook} drv \
-		> /dev/null 2>&1 || return 1
+	# Setup HCI.  If the hook is already connected, another start set
+	# up the stack (or is setting it up): leave it alone.
+	if ! ngctl mkpeer ${dev}: hci ${hook} drv > /dev/null 2>&1; then
+		ngctl info ${dev}:${hook} > /dev/null 2>&1 && return 2
+		return 1
+	fi
 
 	ngctl name ${dev}:${hook} ${dev}hci \
 		> /dev/null 2>&1 || return 1
@@ -286,10 +289,19 @@ bluetooth_start()
 	fi
 
 	# Setup stack
-	if ! bluetooth_setup_stack ${dev} ${hook} ; then
+	bluetooth_setup_stack ${dev} ${hook}
+	case $? in
+	0)
+		;;
+	2)
+		[ -z "${rc_quiet}" ] &&
+		    echo 1>&2 "Bluetooth stack for device ${dev} is already set up."
+		;;
+	*)
 		bluetooth_shutdown_stack $dev
 		err 1 "Unable to setup Bluetooth stack for device ${dev}"
-	fi
+		;;
+	esac
 
 	return 0
 }
