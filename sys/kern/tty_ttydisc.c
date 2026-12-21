@@ -232,6 +232,7 @@ ttydisc_read_canonical(struct tty *tp, struct uio *uio, int ioflag)
 			else if (ioflag & IO_NDELAY)
 				return (EWOULDBLOCK);
 
+			ttydevsw_inwait(tp);
 			error = tty_wait(tp, &tp->t_inwait);
 			if (error)
 				return (error);
@@ -298,6 +299,7 @@ ttydisc_read_raw_no_timer(struct tty *tp, struct uio *uio, int ioflag)
 		else if (ioflag & IO_NDELAY)
 			return (EWOULDBLOCK);
 
+		ttydevsw_inwait(tp);
 		error = tty_wait(tp, &tp->t_inwait);
 		if (error)
 			return (error);
@@ -351,6 +353,7 @@ ttydisc_read_raw_read_timer(struct tty *tp, struct uio *uio, int ioflag,
 		else if (ioflag & IO_NDELAY)
 			return (EWOULDBLOCK);
 
+		ttydevsw_inwait(tp);
 		error = tty_timedwait(tp, &tp->t_inwait, hz);
 		if (error)
 			return (error == EWOULDBLOCK ? 0 : error);
@@ -401,6 +404,7 @@ ttydisc_read_raw_interbyte_timer(struct tty *tp, struct uio *uio, int ioflag)
 		else if (ioflag & IO_NDELAY)
 			return (EWOULDBLOCK);
 
+		ttydevsw_inwait(tp);
 		error = tty_wait(tp, &tp->t_inwait);
 		if (error)
 			return (error);
