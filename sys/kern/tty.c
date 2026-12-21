@@ -893,8 +893,10 @@ ttydev_poll(struct cdev *dev, int events, struct thread *td)
 	}
 
 	if (revents == 0) {
-		if (events & (POLLIN|POLLRDNORM))
+		if (events & (POLLIN|POLLRDNORM)) {
+			ttydevsw_inwait(tp);
 			selrecord(td, &tp->t_inpoll);
+		}
 		if (events & (POLLOUT|POLLWRNORM))
 			selrecord(td, &tp->t_outpoll);
 	}
@@ -1263,6 +1265,12 @@ ttydevsw_defbusy(struct tty *tp __unused)
 	return (false);
 }
 
+static void
+ttydevsw_definwait(struct tty *tp __unused)
+{
+
+}
+
 /*
  * TTY allocation and deallocation. TTY devices can be deallocated when
  * the driver doesn't use it anymore, when the TTY isn't a session's
@@ -1298,6 +1306,7 @@ tty_alloc_mutex(struct ttydevsw *tsw, void *sc, struct mtx *mutex)
 	PATCH_FUNC(pktnotify);
 	PATCH_FUNC(free);
 	PATCH_FUNC(busy);
+	PATCH_FUNC(inwait);
 #undef PATCH_FUNC
 
 	tp = malloc(sizeof(struct tty) + TTY_PRBUF_SIZE, M_TTY,
