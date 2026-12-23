@@ -56,3 +56,9 @@ int set_pcir_handler(struct passthru_softc *sc, int reg, int len,
 int passthru_set_bar_handler(struct passthru_softc *sc, int baridx,
     uint64_t off, uint64_t size, passthru_read_handler rhandler,
     passthru_write_handler whandler);
+uint64_t passthru_bar_read(struct passthru_softc *sc, int baridx,
+    uint64_t offset, int size);
+void passthru_bar_write(struct passthru_softc *sc, int baridx,
+    uint64_t offset, int size, uint64_t value);
+void *passthru_get_quirk_arg(struct passthru_softc *sc);
+void passthru_set_quirk_arg(struct passthru_softc *sc, void *arg);

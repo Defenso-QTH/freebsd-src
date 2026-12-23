@@ -123,6 +123,8 @@ struct passthru_softc {
 
 	TAILQ_HEAD(,
 	    passthru_bar_handler) psc_bar_handler[PCI_BARMAX_WITH_ROM + 1];
+
+	void		*psc_quirk_arg;
 };
 
 static int
@@ -849,6 +851,65 @@ set_pcir_handler(struct passthru_softc *sc, int reg, int len,
 	}
 
 	return (0);
+}
+
+void *
+passthru_get_quirk_arg(struct passthru_softc *sc)
+{
+	assert(sc != NULL);
+
+	return (sc->psc_quirk_arg);
+}
+
+void
+passthru_set_quirk_arg(struct passthru_softc *sc, void *arg)
+{
+	assert(sc != NULL);
+
+	sc->psc_quirk_arg = arg;
+}
+
+/*
+ * Access the physical BAR.  For use by BAR handlers, which are called with
+ * psc_io_mtx held.
+ */
+void
+passthru_bar_write(struct passthru_softc *sc, int baridx, uint64_t offset,
+    int size, uint64_t value)
+{
+	struct pci_bar_ioreq pio;
+
+	assert(size == 1 || size == 2 || size == 4);
+
+	bzero(&pio, sizeof(pio));
+	pio.pbi_sel = sc->psc_sel;
+	pio.pbi_op = PCIBARIO_WRITE;
+	pio.pbi_bar = baridx;
+	pio.pbi_offset = (uint32_t)offset;
+	pio.pbi_width = size;
+	pio.pbi_value = (uint32_t)value;
+
+	(void)ioctl(pcifd, PCIOCBARIO, &pio);
+}
+
+uint64_t
+passthru_bar_read(struct passthru_softc *sc, int baridx, uint64_t offset,
+    int size)
+{
+	struct pci_bar_ioreq pio;
+
+	assert(size == 1 || size == 2 || size == 4);
+
+	bzero(&pio, sizeof(pio));
+	pio.pbi_sel = sc->psc_sel;
+	pio.pbi_op = PCIBARIO_READ;
+	pio.pbi_bar = baridx;
+	pio.pbi_offset = (uint32_t)offset;
+	pio.pbi_width = size;
+
+	(void)ioctl(pcifd, PCIOCBARIO, &pio);
+
+	return (pio.pbi_value);
 }
 
 int
@@ -1646,7 +1707,6 @@ passthru_write_locked(struct pci_devinst *pi, int baridx, uint64_t offset,
 {
 	struct passthru_softc *sc;
 	struct passthru_bar_handler *handler;
-	struct pci_bar_ioreq pio;
 
 	sc = pi->pi_arg;
 
@@ -1675,15 +1735,7 @@ passthru_write_locked(struct pci_devinst *pi, int baridx, uint64_t offset,
 			return;
 		}
 
-		bzero(&pio, sizeof(pio));
-		pio.pbi_sel = sc->psc_sel;
-		pio.pbi_op = PCIBARIO_WRITE;
-		pio.pbi_bar = baridx;
-		pio.pbi_offset = (uint32_t)offset;
-		pio.pbi_width = size;
-		pio.pbi_value = (uint32_t)value;
-
-		(void)ioctl(pcifd, PCIOCBARIO, &pio);
+		passthru_bar_write(sc, baridx, offset, size, value);
 	}
 }
 
@@ -1693,7 +1745,6 @@ passthru_read_locked(struct pci_devinst *pi, int baridx, uint64_t offset,
 {
 	struct passthru_softc *sc;
 	struct passthru_bar_handler *handler;
-	struct pci_bar_ioreq pio;
 	uint64_t val;
 
 	sc = pi->pi_arg;
@@ -1722,16 +1773,7 @@ passthru_read_locked(struct pci_devinst *pi, int baridx, uint64_t offset,
 			    offset - handler->off, size));
 		}
 
-		bzero(&pio, sizeof(pio));
-		pio.pbi_sel = sc->psc_sel;
-		pio.pbi_op = PCIBARIO_READ;
-		pio.pbi_bar = baridx;
-		pio.pbi_offset = (uint32_t)offset;
-		pio.pbi_width = size;
-
-		(void)ioctl(pcifd, PCIOCBARIO, &pio);
-
-		val = pio.pbi_value;
+		val = passthru_bar_read(sc, baridx, offset, size);
 	}
 
 	return (val);
