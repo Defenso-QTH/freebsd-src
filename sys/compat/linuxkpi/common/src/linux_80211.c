@@ -909,10 +909,13 @@ lkpi_sta_sync_from_ni(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 	enum ieee80211_bss_changed bss_changed;
 	enum ieee80211_rate_control_changed_flags rc_changed;
 	enum ieee80211_sta_rx_bandwidth bandwidth;
+	struct lkpi_sta *lsta;
 	uint8_t rx_nss;
 
 	if (updchnctx)
 		lockdep_assert_wiphy(hw->wiphy);
+
+	lsta = STA_TO_LSTA(sta);
 
 	bss_changed = 0;
 	rc_changed = 0;
@@ -958,7 +961,7 @@ lkpi_sta_sync_from_ni(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 	    updchnctx, rc_changed, (uintmax_t)bss_changed,
 	    sta->deflink.bandwidth, sta->deflink.rx_nss);
 
-	if (rc_changed != 0)
+	if (rc_changed != 0 && lsta->added_to_drv)
 		lkpi_80211_mo_link_sta_rc_update(hw, vif, &sta->deflink, rc_changed);
 
 	return (bss_changed);
