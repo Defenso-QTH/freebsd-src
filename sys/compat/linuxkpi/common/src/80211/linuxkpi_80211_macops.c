@@ -782,9 +782,16 @@ lkpi_80211_mo_link_sta_rc_update(struct ieee80211_hw *hw,
     enum ieee80211_rate_control_changed_flags rc_changed)
 {
 	struct lkpi_hw *lhw;
+	struct lkpi_sta *lsta;
+	struct lkpi_vif *lvif;
 
 	lhw = HW_TO_LHW(hw);
 	if (lhw->ops->link_sta_rc_update == NULL)
+		return;
+
+	lvif = VIF_TO_LVIF(vif);
+	lsta = STA_TO_LSTA(link_sta->sta);
+	if (!lvif->added_to_drv || !lsta->added_to_drv)
 		return;
 
 	LKPI_80211_TRACE_MO("hw %p vif %p link_sta %p rc_changed %#010x",
