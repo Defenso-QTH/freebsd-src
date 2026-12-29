@@ -2491,6 +2491,10 @@ lkpi_init_chandef(struct ieee80211com *ic __unused,
 
 	cfg80211_chandef_create(chandef, chan,
 	    (can_ht) ? NL80211_CHAN_HT20 : NL80211_CHAN_NO_HT);
+	if (chan->max_reg_power == 0) {
+		chan->max_reg_power = (c->ic_maxregpower > 0) ?
+		    c->ic_maxregpower : chan->max_power;
+	}
 	chandef->center_freq1 = ieee80211_get_channel_center_freq1(c);
 	chandef->center_freq2 = ieee80211_get_channel_center_freq2(c);
 
@@ -7970,6 +7974,32 @@ linuxkpi_regulatory_set_wiphy_regd_sync(struct wiphy *wiphy,
 	if (rd->isocc[0] == '\0') {
 		rd->isocc[0] = regd->alpha2[0];
 		rd->isocc[1] = regd->alpha2[1];
+	}
+
+	for (enum nl80211_band band = 0; band < NUM_NL80211_BANDS; band++) {
+		struct ieee80211_supported_band *sband = wiphy->bands[band];
+		if (sband == NULL)
+			continue;
+		for (int i = 0; i < sband->n_channels; i++) {
+			struct linuxkpi_ieee80211_channel *ch =
+			    &sband->channels[i];
+			int freq_khz = ch->center_freq * 1000;
+
+			for (int r = 0; r < regd->n_reg_rules; r++) {
+				const struct ieee80211_reg_rule *rule =
+				    &regd->reg_rules[r];
+				if (freq_khz >= rule->freq_range.start_freq_khz &&
+				    freq_khz <= rule->freq_range.end_freq_khz) {
+					int dbm = rule->power_rule.max_eirp / 100;
+					if (dbm > 0)
+						ch->max_reg_power = dbm;
+					if (rule->power_rule.max_antenna_gain > 0)
+						ch->max_antenna_gain =
+						    rule->power_rule.max_antenna_gain / 100;
+					break;
+				}
+			}
+		}
 	}
 
 	TODO();
