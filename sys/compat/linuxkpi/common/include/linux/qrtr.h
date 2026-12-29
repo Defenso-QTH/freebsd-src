@@ -1,8 +1,12 @@
 /*-
- * SPDX-License-Identifier: BSD-2-Clause
+ * SPDX-License-Identifier: (GPL-2.0 WITH Linux-syscall-note) AND BSD-2-Clause
  *
  * Copyright (c) 2022-2023 Bjoern A. Zeeb
  * Copyright (c) 2026 Quentin Thebault
+ *
+ * The QRTR packet types and structures are derived from Linux
+ * include/uapi/linux/qrtr.h (GPL-2.0 WITH Linux-syscall-note).  The license
+ * below covers the parts that come from the original LinuxKPI header.
  *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions

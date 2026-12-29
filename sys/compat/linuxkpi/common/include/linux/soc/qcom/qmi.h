@@ -1,8 +1,14 @@
 /*-
- * SPDX-License-Identifier: BSD-2-Clause
+ * SPDX-License-Identifier: GPL-2.0 AND BSD-2-Clause
  *
  * Copyright (c) 2022-2023 Bjoern A. Zeeb
+ * Copyright (c) 2012-2014, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2017, Linaro Ltd.
  * Copyright (c) 2026 Quentin Thebault
+ *
+ * The QMI structures, constants and prototypes are derived from Linux
+ * include/linux/soc/qcom/qmi.h (GPL-2.0).  The license below covers the
+ * parts that come from the original LinuxKPI header.
  *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions
