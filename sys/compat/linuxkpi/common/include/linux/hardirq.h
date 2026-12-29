@@ -37,7 +37,8 @@
 #include <sys/bus.h>
 #include <sys/interrupt.h>
 
-#define	synchronize_irq(irq)	_intr_drain((irq))
+void lkpi_synchronize_irq(unsigned int);
+#define	synchronize_irq(irq)	lkpi_synchronize_irq((irq))
 
 /*
  * FIXME: In the i915 driver's `intel_engine_cs.c` file,
