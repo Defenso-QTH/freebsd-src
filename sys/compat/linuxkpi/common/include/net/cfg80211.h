@@ -1318,6 +1318,8 @@ void linuxkpi_wiphy_delayed_work_cancel(struct wiphy *,
 void linuxkpi_wiphy_delayed_work_flush(struct wiphy *,
     struct wiphy_delayed_work *);
 
+int linuxkpi_regulatory_set_wiphy_regd(struct wiphy *wiphy,
+    const struct linuxkpi_ieee80211_regdomain *regd);
 int linuxkpi_regulatory_set_wiphy_regd_sync(struct wiphy *wiphy,
     struct linuxkpi_ieee80211_regdomain *regd);
 uint32_t linuxkpi_cfg80211_calculate_bitrate(struct rate_info *);
@@ -1751,17 +1753,7 @@ regulatory_set_wiphy_regd(struct wiphy *wiphy,
 {
 
 	IMPROVE();
-	if (regd == NULL)
-		return (EINVAL);
-
-	/* XXX-BZ wild guessing here based on brcmfmac. */
-	if (wiphy->regulatory_flags & REGULATORY_WIPHY_SELF_MANAGED)
-		wiphy->regd = regd;
-	else
-		return (EPERM);
-
-	/* XXX FIXME, do we have to do anything with reg_notifier? */
-	return (0);
+	return (linuxkpi_regulatory_set_wiphy_regd(wiphy, regd));
 }
 
 static __inline int
