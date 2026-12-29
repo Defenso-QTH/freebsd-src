@@ -576,6 +576,7 @@ static int ath11k_pci_config_msi_data(struct ath11k_pci *ab_pci)
 		ab_pci->ab->pci.msi.addr_hi = 0;
 	ath11k_dbg(ab_pci->ab, ATH11K_DBG_PCI, "after request_irq msi_addr 0x%08x%08x\n",
 		   ab_pci->ab->pci.msi.addr_hi, ab_pci->ab->pci.msi.addr_lo);
+	ath11k_pci_msi_disable(ab_pci);
 #endif
 
 	ath11k_dbg(ab_pci->ab, ATH11K_DBG_PCI, "after request_irq msi_ep_base_data %d\n",
