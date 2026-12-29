@@ -306,6 +306,40 @@ lkpi_enable_irq(unsigned int irq)
 	    NULL, lkpi_irq_handler, irqe, &irqe->tag);
 }
 
+/*
+ * Wait for a running handler to finish, unless we are that handler.
+ */
+static void
+lkpi_irq_wait(struct irq_ent *irqe)
+{
+	mtx_assert(&irqe->mtx, MA_OWNED);
+	while (irqe->busy_td != NULL && irqe->busy_td != curthread)
+		mtx_sleep(irqe, &irqe->mtx, 0, "lkpiirq", 0);
+}
+
+/*
+ * Draining the interrupt thread is not enough: enable_irq() replays a
+ * pending interrupt on lkpi_irq_tq.
+ */
+void
+lkpi_synchronize_irq(unsigned int irq)
+{
+	struct irq_ent *irqe;
+	struct device *dev;
+
+	_intr_drain(irq);
+
+	dev = lkpi_pci_find_irq_dev(irq);
+	if (dev == NULL)
+		return;
+	irqe = lkpi_irq_ent(dev, irq);
+	if (irqe == NULL || !irqe->lazy)
+		return;
+	mtx_lock(&irqe->mtx);
+	lkpi_irq_wait(irqe);
+	mtx_unlock(&irqe->mtx);
+}
+
 static void
 lkpi_disable_irq_common(unsigned int irq, bool sync)
 {
@@ -321,13 +355,8 @@ lkpi_disable_irq_common(unsigned int irq, bool sync)
 	if (irqe->lazy) {
 		mtx_lock(&irqe->mtx);
 		irqe->depth++;
-		/*
-		 * Wait for a running handler to finish, unless we are that
-		 * handler, as Linux disable_irq() does.
-		 */
-		while (sync && irqe->busy_td != NULL &&
-		    irqe->busy_td != curthread)
-			mtx_sleep(irqe, &irqe->mtx, 0, "lkpiirq", 0);
+		if (sync)
+			lkpi_irq_wait(irqe);
 		mtx_unlock(&irqe->mtx);
 		return;
 	}
