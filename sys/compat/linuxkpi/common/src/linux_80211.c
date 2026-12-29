@@ -1588,6 +1588,22 @@ linuxkpi_ieee80211_get_channel(struct wiphy *wiphy, uint32_t freq)
 
 #ifdef LKPI_80211_HW_CRYPTO
 static int
+lkpi_lsta_key_slot(const struct ieee80211_node *ni,
+    const struct ieee80211_key *k)
+{
+
+	if (k == NULL)
+		return (-1);
+	if (ni != NULL && k == &ni->ni_ucastkey)
+		return (IEEE80211_WEP_NKID);
+	if (ni == NULL || ni->ni_vap == NULL ||
+	    !ieee80211_is_key_global(ni->ni_vap, k) ||
+	    k->wk_keyix >= IEEE80211_WEP_NKID)
+		return (-1);
+	return (k->wk_keyix);
+}
+
+static int
 lkpi_sta_del_keys(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
     struct lkpi_sta *lsta)
 {
@@ -1671,7 +1687,7 @@ lkpi_iv_key_delete(struct ieee80211vap *vap, const struct ieee80211_key *k)
 	struct ieee80211_sta *sta;
 	struct ieee80211_node *ni;
 	struct ieee80211_key_conf *kc;
-	int error;
+	int error, slot;
 
 	ic = vap->iv_ic;
 	lhw = ic->ic_softc;
@@ -1727,7 +1743,8 @@ lkpi_iv_key_delete(struct ieee80211vap *vap, const struct ieee80211_key *k)
 	}
 	sta = LSTA_TO_STA(lsta);
 
-	if (lsta->kc[k->wk_keyix] == NULL) {
+	slot = lkpi_lsta_key_slot(ni, k);
+	if (slot < 0 || lsta->kc[slot] == NULL) {
 #ifdef LINUXKPI_DEBUG_80211
 		if (linuxkpi_debug_80211 & D80211_TRACE_HW_CRYPTO)
 			ic_printf(ic, "%d %lu %s: sta %6D and no key information, "
@@ -1738,7 +1755,7 @@ lkpi_iv_key_delete(struct ieee80211vap *vap, const struct ieee80211_key *k)
 		ieee80211_free_node(ni);
 		return (1);
 	}
-	kc = lsta->kc[k->wk_keyix];
+	kc = lsta->kc[slot];
 
 #ifdef LINUXKPI_DEBUG_80211
 	if (linuxkpi_debug_80211 & D80211_TRACE_HW_CRYPTO)
@@ -1766,7 +1783,7 @@ lkpi_iv_key_delete(struct ieee80211vap *vap, const struct ieee80211_key *k)
 		    DISABLE_KEY, "DISABLE", sta->addr, ":",
 		    kc->keyidx, kc->hw_key_idx, kc->flags, IEEE80211_KEY_FLAG_BITS);
 #endif
-	lsta->kc[k->wk_keyix] = NULL;
+	lsta->kc[slot] = NULL;
 	free(kc, M_LKPI80211);
 	error = 1;
 out:
@@ -1790,7 +1807,7 @@ lkpi_iv_key_set(struct ieee80211vap *vap, const struct ieee80211_key *k)
 	uint32_t lcipher;
 	uint16_t exp_flags;
 	uint8_t keylen;
-	int error;
+	int error, slot;
 
 	ic = vap->iv_ic;
 	lhw = ic->ic_softc;
@@ -1823,6 +1840,14 @@ lkpi_iv_key_set(struct ieee80211vap *vap, const struct ieee80211_key *k)
 	}
 	sta = LSTA_TO_STA(lsta);
 
+	slot = lkpi_lsta_key_slot(ni, k);
+	if (slot < 0) {
+		ic_printf(ic, "%s: sta %6D no slot for key %p keyidx %u\n",
+		    __func__, sta->addr, ":", k, k->wk_keyix);
+		ieee80211_free_node(ni);
+		return (0);
+	}
+
 	keylen = k->wk_keylen;
 	lcipher = lkpi_net80211_to_l80211_cipher_suite(
 	    k->wk_cipher->ic_cipher, k->wk_keylen);
@@ -1841,12 +1866,12 @@ lkpi_iv_key_set(struct ieee80211vap *vap, const struct ieee80211_key *k)
 		return (0);
 	}
 
-	if (lsta->kc[k->wk_keyix] != NULL) {
+	if (lsta->kc[slot] != NULL) {
 		IMPROVE("Still in firmware? Del first. Can we assert this cannot happen?");
 		ic_printf(ic, "%s: sta %6D found with key information\n",
 		    __func__, sta->addr, ":");
-		kc = lsta->kc[k->wk_keyix];
-		lsta->kc[k->wk_keyix] = NULL;
+		kc = lsta->kc[slot];
+		lsta->kc[slot] = NULL;
 		free(kc, M_LKPI80211);
 		kc = NULL;	/* safeguard */
 	}
@@ -1883,7 +1908,7 @@ lkpi_iv_key_set(struct ieee80211vap *vap, const struct ieee80211_key *k)
 		IMPROVE();
 		break;
 	};
-	lsta->kc[k->wk_keyix] = kc;
+	lsta->kc[slot] = kc;
 
 #ifdef LINUXKPI_DEBUG_80211
 	if (linuxkpi_debug_80211 & D80211_TRACE_HW_CRYPTO)
@@ -1901,7 +1926,7 @@ lkpi_iv_key_set(struct ieee80211vap *vap, const struct ieee80211_key *k)
 		ic_printf(ic, "%d %lu %s: set_key cmd %d(%s) for sta %6D failed: %d\n",
 		    curthread->td_tid, jiffies, __func__,
 		    SET_KEY, "SET", sta->addr, ":", error);
-		lsta->kc[k->wk_keyix] = NULL;
+		lsta->kc[slot] = NULL;
 		free(kc, M_LKPI80211);
 		ieee80211_free_node(ni);
 		return (0);
@@ -5975,12 +6000,14 @@ lkpi_hw_crypto_prepare(struct lkpi_sta *lsta, struct ieee80211_key *k,
 {
 	struct ieee80211_tx_info *info;
 	struct ieee80211_key_conf *kc;
+	int slot;
 
 	KASSERT(lsta != NULL, ("%s: lsta is NULL", __func__));
 	KASSERT(k != NULL, ("%s: key is NULL", __func__));
 	KASSERT(skb != NULL, ("%s: skb is NULL", __func__));
 
-	kc = lsta->kc[k->wk_keyix];
+	slot = lkpi_lsta_key_slot(lsta->ni, k);
+	kc = (slot >= 0) ? lsta->kc[slot] : NULL;
 
 	info = IEEE80211_SKB_CB(skb);
 	info->control.hw_key = kc;
@@ -6019,8 +6046,10 @@ static uint8_t
 lkpi_hw_crypto_tailroom(struct lkpi_sta *lsta, struct ieee80211_key *k)
 {
 	struct ieee80211_key_conf *kc;
+	int slot;
 
-	kc = lsta->kc[k->wk_keyix];
+	slot = lkpi_lsta_key_slot(lsta->ni, k);
+	kc = (slot >= 0) ? lsta->kc[slot] : NULL;
 	if (kc == NULL)
 		return (0);
 
@@ -6070,8 +6099,11 @@ lkpi_80211_txq_tx_one(struct lkpi_sta *lsta, struct mbuf *m)
 
 #ifdef LKPI_80211_HW_CRYPTO
 		if (lkpi_hwcrypto) {
+			int slot;
+
 			k = ieee80211_crypto_get_txkey(ni, m);
-			if (k != NULL && lsta->kc[k->wk_keyix] != NULL)
+			slot = lkpi_lsta_key_slot(ni, k);
+			if (slot >= 0 && lsta->kc[slot] != NULL)
 				keyix = k->wk_keyix;
 		}
 #endif
