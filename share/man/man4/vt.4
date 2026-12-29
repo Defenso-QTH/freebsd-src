@@ -51,6 +51,8 @@ In
 .Cd kern.vt.fb.default_mode= Ns Ao Ar X Ac Ns x Ns Ao Ar Y Ac
 .Cd kern.vt.fb.modes. Ns Ao Ar connector Ac Ns = Ns Ao Ar X Ac Ns x Ns Ao Ar Y Ac
 .Cd kern.vt.slow_down= Ns Ao Ar delay Ac
+.Cd kern.vt.splash_frame_delay= Ns Ao Ar milliseconds Ac
+.Cd kern.vt.splash_frames= Ns Ao Ar number Ac
 .Cd kern.vt.splash_hold= Ns Ar 1
 .Cd screen.font= Ns Ao Ar X Ac Ns x Ns Ao Ar Y Ac
 .Pp
@@ -283,6 +285,18 @@ Setting
 to a non-zero number will make console output synchronous (ie:
 not dependent on timers and interrupts) and slow it down in proportion
 to the number.
+.It Va kern.vt.splash_frame_delay
+Time between two frames of an animated boot splash screen, in milliseconds,
+from 40 to 1000.
+The default is 100.
+.It Va kern.vt.splash_frames
+Number of frames in the boot splash image, stacked vertically from first to
+last.
+The frames are shown in a loop until the splash screen is removed.
+The image height must be a multiple of this number.
+Otherwise the image is handled as a still image, which is not shown if it is
+taller than the screen.
+The default is 1, a still image.
 .It Va kern.vt.splash_hold
 Set to 1 to keep the boot splash screen described in
 .Xr splash 4

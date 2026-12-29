@@ -168,6 +168,13 @@ SYSCTL_PROC(_kern_vt, OID_AUTO, splash_hold,
     sysctl_vt_splash_hold, "I",
     "Keep the boot splash screen until the console is needed "
     "(set to 0 to remove it)");
+/* Needed by cninit(), before sysctl tunables apply: see vtterm_cnprobe(). */
+static int vt_splash_frames = 1;
+SYSCTL_INT(_kern_vt, OID_AUTO, splash_frames, CTLFLAG_RDTUN | CTLFLAG_NOFETCH,
+    &vt_splash_frames, 0,
+    "Number of animation frames stacked vertically in the boot splash image");
+static VT_SYSCTL_INT(splash_frame_delay, 100,
+    "Time between boot splash animation frames (milliseconds)");
 
 static unsigned int vt_unit = 0;
 static MALLOC_DEFINE(M_VT, "vt", "vt device");
@@ -205,6 +212,9 @@ static int vt_late_window_switch(struct vt_window *);
 static int vt_proc_alive(struct vt_window *);
 static void vt_resize(struct vt_device *);
 static void vt_update_static(void *);
+#ifdef DEV_SPLASH
+static int vt_splash_animate(struct vt_device *);
+#endif
 #ifndef SC_NO_CUTPASTE
 static void vt_mouse_paste(void);
 #endif
@@ -1647,8 +1657,18 @@ vt_timer(void *arg)
 {
 	struct vt_device *vd;
 	int changed;
+#ifdef DEV_SPLASH
+	int ms;
+#endif
 
 	vd = arg;
+#ifdef DEV_SPLASH
+	ms = vt_splash_animate(vd);
+	if (ms != 0) {
+		vt_schedule_flush(vd, ms);
+		return;
+	}
+#endif
 	/* Update screen if required. */
 	changed = vt_flush(vd);
 
@@ -1710,11 +1730,96 @@ vtterm_done(struct terminal *tm)
 }
 
 #ifdef DEV_SPLASH
+/* Animation frame shown, written by vt_timer() only. */
+static unsigned int vt_splash_frame;
+
+/*
+ * Number of frames in a splash image.  The shutdown splash is not animated,
+ * and an image which does not divide evenly is shown whole.
+ */
+static unsigned int
+vt_splash_nframes(const struct splash_info *si)
+{
+
+	if (rebooting != 0 || vt_splash_frames < 2 ||
+	    si->si_height < vt_splash_frames ||
+	    si->si_height % vt_splash_frames != 0)
+		return (1);
+	return (vt_splash_frames);
+}
+
+static void
+vt_splash_draw(struct vt_device *vd, const struct splash_info *si)
+{
+	const unsigned char *image;
+	unsigned int height, nframes;
+	vt_axis_t top, left;
+
+	nframes = vt_splash_nframes(si);
+	height = si->si_height / nframes;
+	image = (const unsigned char *)roundup2((uintptr_t)(si + 1), 8);
+	if (nframes > 1)
+		image += (size_t)vt_splash_frame * height * si->si_width *
+		    si->si_depth;
+	top = (vd->vd_height - height) / 2;
+	left = (vd->vd_width - si->si_width) / 2;
+	vd->vd_driver->vd_bitblt_argb(vd, vd->vd_curwindow, image,
+	    si->si_width, height, left, top);
+}
+
+/*
+ * Show the next frame of an animated boot splash.  Returns the time until the
+ * following one in milliseconds, or 0 if there is nothing to animate.
+ *
+ * The device lock keeps the window, the driver and most users of VDF_SPLASH
+ * away.  The console input and debugger paths clear the flag without it, so
+ * check again after drawing and have the console redrawn over the frame.
+ */
+static int
+vt_splash_animate(struct vt_device *vd)
+{
+	struct splash_info *si;
+	struct vt_window *vw;
+	unsigned int nframes;
+	bool removed;
+
+	VT_LOCK_ASSERT(vd, MA_OWNED);
+
+	vw = vd->vd_curwindow;
+	if (vw == NULL || (vd->vd_flags & VDF_SPLASH) == 0 ||
+	    (vd->vd_flags & VDF_TEXTMODE) != 0 ||
+	    (vw->vw_flags & VWF_GRAPHICS) != 0 || KERNEL_PANICKED())
+		return (0);
+
+	si = MD_FETCH(preload_kmdp, MODINFOMD_SPLASH, struct splash_info *);
+	if (si == NULL || si->si_depth != 4 ||
+	    vd->vd_driver->vd_bitblt_argb == NULL)
+		return (0);
+	nframes = vt_splash_nframes(si);
+	if (nframes < 2)
+		return (0);
+
+	VT_FLUSH_LOCK(vd);
+	vt_splash_frame = (vt_splash_frame + 1) % nframes;
+	vt_splash_draw(vd, si);
+	VT_FLUSH_UNLOCK(vd);
+
+	vtbuf_lock(&vw->vw_buf);
+	removed = (vd->vd_flags & VDF_SPLASH) == 0;
+	if (removed)
+		vd->vd_flags |= VDF_INVALID;
+	vtbuf_unlock(&vw->vw_buf);
+	if (removed)
+		return (1000 / VT_TIMERFREQ);
+
+	/* vt_schedule_flush() takes up to a second. */
+	return (imin(imax(vt_splash_frame_delay, 1000 / VT_TIMERFREQ), 1000));
+}
+
 static void
 vtterm_splash(struct vt_device *vd)
 {
 	struct splash_info *si;
-	uintptr_t image;
 	vt_axis_t top, left;
 
 	if (KERNEL_PANICKED())
@@ -1747,15 +1852,8 @@ vtterm_splash(struct vt_device *vd)
 		vd->vd_driver->vd_bitblt_bmp(vd,
 		    vd->vd_curwindow, vt_logo_image, NULL, vt_logo_width,
 		    vt_logo_height, left, top, TC_WHITE, TC_BLACK);
-	} else {
-		image = (uintptr_t)si + sizeof(struct splash_info);
-		image = roundup2(image, 8);
-		top = (vd->vd_height - si->si_height) / 2;
-		left = (vd->vd_width - si->si_width) / 2;
-		vd->vd_driver->vd_bitblt_argb(vd, vd->vd_curwindow,
-		    (unsigned char *)image, si->si_width, si->si_height,
-		    left, top);
-	}
+	} else
+		vt_splash_draw(vd, si);
 }
 #endif
 
@@ -1963,6 +2061,7 @@ vtterm_cnprobe(struct terminal *tm, struct consdev *cp)
 
 	if (vtdbest != NULL) {
 #ifdef DEV_SPLASH
+		TUNABLE_INT_FETCH("kern.vt.splash_frames", &vt_splash_frames);
 		if (!vt_splash_cpu)
 			vtterm_splash(vd);
 #endif
