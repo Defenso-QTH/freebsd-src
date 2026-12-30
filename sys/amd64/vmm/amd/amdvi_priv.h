@@ -350,6 +350,10 @@ struct ivhd_dev_cfg {
 	uint32_t end_id;
 	uint8_t	 data;			/* Device configuration. */
 	bool	 enable_ats;		/* ATS enabled for the device. */
+	bool	 ats_disabled;		/* ATS explicitly disabled by BIOS. */
+	bool	 has_alias;		/* Uses alias initiator RID. */
+	bool	 is_special;		/* Non-PCI initiator (IOAPIC/HPET/HID). */
+	uint16_t alias_id;		/* Alias initiator RID (UsedId). */
 	int	 ats_qlen;		/* ATS invalidation queue depth. */
 };
 
