@@ -83,13 +83,10 @@ SYSCTL_INT(_hw_vmm_amdvi, OID_AUTO, enable, CTLFLAG_RDTUN,
     &amdvi_enable_user, 0, NULL);
 TUNABLE_INT("hw.vmm.amdvi_enable", &amdvi_enable_user);
 
-#ifdef AMDVI_ATS_ENABLE
-/* XXX: ATS is not tested. */
 static int amdvi_enable_iotlb = 1;
 SYSCTL_INT(_hw_vmm_amdvi, OID_AUTO, iotlb_enabled, CTLFLAG_RDTUN,
     &amdvi_enable_iotlb, 0, NULL);
 TUNABLE_INT("hw.vmm.enable_iotlb", &amdvi_enable_iotlb);
-#endif
 
 static int amdvi_host_ptp = 0;	/* Use 1:1 identity pass-through for host. */
 SYSCTL_INT(_hw_vmm_amdvi, OID_AUTO, host_ptp, CTLFLAG_RDTUN,
@@ -135,36 +132,34 @@ amdvi_pci_read(struct amdvi_softc *softc, int off)
 	    off, 4));
 }
 
-#ifdef AMDVI_ATS_ENABLE
-/* XXX: Should be in pci.c */
 /*
- * Check if device has ATS capability and its enabled.
+ * Check if device has ATS capability and it is enabled.
  * If ATS is absent or disabled, return (-1), otherwise ATS
  * queue length.
  */
+#define	PCIM_ATS_EN	BIT(31)
 static int
-amdvi_find_ats_qlen(uint16_t devid)
+amdvi_find_ats_qlen(struct amdvi_softc *softc, uint16_t devid)
 {
 	device_t dev;
 	uint32_t off, cap;
 	int qlen = -1;
 
-	dev = pci_find_bsf(PCI_RID2BUS(devid), PCI_RID2SLOT(devid),
-			   PCI_RID2FUNC(devid));
-
-	if (!dev) {
+	dev = pci_find_dbsf(softc->pci_seg, PCI_RID2BUS(devid),
+	    PCI_RID2SLOT(devid), PCI_RID2FUNC(devid));
+	if (dev == NULL)
 		return (-1);
-	}
-#define PCIM_ATS_EN	BIT(31)
 
 	if (pci_find_extcap(dev, PCIZ_ATS, &off) == 0) {
 		cap = pci_read_config(dev, off + 4, 4);
 		qlen = (cap & 0x1F);
 		qlen = qlen ? qlen : 32;
-		printf("AMD-Vi: PCI device %d.%d.%d ATS %s qlen=%d\n",
-		       RID2PCI_STR(devid),
-		       (cap & PCIM_ATS_EN) ? "enabled" : "Disabled",
-		       qlen);
+		if (bootverbose) {
+			printf("AMD-Vi: PCI device %d.%d.%d ATS %s qlen=%d\n",
+			    RID2PCI_STR(devid),
+			    (cap & PCIM_ATS_EN) ? "enabled" : "disabled",
+			    qlen);
+		}
 		qlen = (cap & PCIM_ATS_EN) ? qlen : -1;
 	}
 
@@ -172,55 +167,42 @@ amdvi_find_ats_qlen(uint16_t devid)
 }
 
 /*
- * Check if an endpoint device support device IOTLB or ATS.
+ * Check if an endpoint device supports device IOTLB or ATS.
  */
 static inline bool
 amdvi_dev_support_iotlb(struct amdvi_softc *softc, uint16_t devid)
 {
 	struct ivhd_dev_cfg *cfg;
 	int qlen, i;
-	bool pci_ats, ivhd_ats;
 
-	qlen = amdvi_find_ats_qlen(devid);
+	KASSERT(softc != NULL, ("softc is NULL"));
+	if (!softc->iotlb)
+		return (false);
+
+	qlen = amdvi_find_ats_qlen(softc, devid);
 	if (qlen < 0)
 		return (false);
 
-	KASSERT(softc, ("softc is NULL"));
 	cfg = softc->dev_cfg;
-
-	ivhd_ats = false;
-	for (i = 0; i < softc->dev_cfg_cnt; i++) {
-		if ((cfg->start_id <= devid) && (cfg->end_id >= devid)) {
-			ivhd_ats = cfg->enable_ats;
-			break;
-		}
-		cfg++;
+	for (i = 0; i < softc->dev_cfg_cnt; i++, cfg++) {
+		if (cfg->start_id <= devid && devid <= cfg->end_id &&
+		    cfg->ats_disabled)
+			return (false);
 	}
 
-	pci_ats = (qlen < 0) ? false : true;
-	if (pci_ats != ivhd_ats)
-		device_printf(softc->dev,
-		    "BIOS bug: mismatch in ATS setting for %d.%d.%d,"
-		    "ATS inv qlen = %d\n", RID2PCI_STR(devid), qlen);
-
-	/* Ignore IVRS setting and respect PCI setting. */
-	return (pci_ats);
+	return (true);
 }
-#endif
 
 /* Enable IOTLB support for IOMMU if its supported. */
 static inline void
 amdvi_hw_enable_iotlb(struct amdvi_softc *softc)
 {
-#ifndef AMDVI_ATS_ENABLE
-	softc->iotlb = false;
-#else
 	bool supported;
 
-	supported = (softc->ivhd_flag & IVHD_FLAG_IOTLB) ? true : false;
+	supported = (softc->ivhd_flag & IVHD_FLAG_IOTLB) != 0;
 
-	if (softc->pci_cap & AMDVI_PCI_CAP_IOTLB) {
-		if (!supported)
+	if ((softc->pci_cap & AMDVI_PCI_CAP_IOTLB) != 0) {
+		if (!supported && bootverbose)
 			device_printf(softc->dev, "IOTLB disabled by BIOS.\n");
 
 		if (supported && !amdvi_enable_iotlb) {
@@ -231,8 +213,6 @@ amdvi_hw_enable_iotlb(struct amdvi_softc *softc)
 		supported = false;
 
 	softc->iotlb = supported;
-
-#endif
 }
 
 static int
@@ -369,8 +349,7 @@ amdvi_cmd_inv_iommu_pages(struct amdvi_softc *softc, uint16_t domain_id,
 	amdvi_update_cmd_tail(softc);
 }
 
-#ifdef AMDVI_ATS_ENABLE
-/* Invalidate device IOTLB. */
+/* Invalidate device IOTLB (AMD IOMMU spec section 3.3.4). */
 static void
 amdvi_cmd_inv_iotlb(struct amdvi_softc *softc, uint16_t devid)
 {
@@ -380,25 +359,22 @@ amdvi_cmd_inv_iotlb(struct amdvi_softc *softc, uint16_t devid)
 	if (!softc->iotlb)
 		return;
 
-	qlen = amdvi_find_ats_qlen(devid);
-	if (qlen < 0) {
-		panic("AMDVI: Invalid ATS qlen(%d) for device %d.%d.%d\n",
-		      qlen, RID2PCI_STR(devid));
-	}
+	qlen = amdvi_find_ats_qlen(softc, devid);
+	if (qlen < 0)
+		return;
+
 	cmd = amdvi_get_cmd_tail(softc);
 
 #ifdef AMDVI_DEBUG_CMD
-	device_printf(softc->dev, "Invalidate IOTLB devID 0x%x"
-		      " Qlen:%d\n", devid, qlen);
+	device_printf(softc->dev, "Invalidate IOTLB devID 0x%x Qlen:%d\n",
+	    devid, qlen);
 #endif
 	cmd->opcode = AMDVI_INVD_IOTLB_OPCODE;
-	cmd->word0 = devid;
-	cmd->word1 = qlen;
-	cmd->addr = AMDVI_INVD_IOTLB_ALL_ADDR |
-		AMDVI_INVD_IOTLB_S;
+	cmd->word0 = devid | ((uint32_t)(qlen & 0xff) << 24);
+	cmd->word1 = devid;
+	cmd->addr = AMDVI_INVD_IOTLB_ALL_ADDR | AMDVI_INVD_IOTLB_S;
 	amdvi_update_cmd_tail(softc);
 }
-#endif
 
 /* Invalidate all IOMMU caches (requires IASup). */
 static void
@@ -927,14 +903,13 @@ amdvi_setup_hw(struct amdvi_softc *softc)
 
 	dev = softc->dev;
 
-	amdvi_hw_enable_iotlb(softc);
-
 	amdvi_print_dev_cap(softc);
 
 	if ((status = amdvi_print_pci_cap(dev)) != 0) {
 		device_printf(dev, "PCI capability.\n");
 		return (status);
 	}
+	amdvi_hw_enable_iotlb(softc);
 	if ((status = amdvi_init_cmd(softc)) != 0) {
 		device_printf(dev, "Couldn't configure command buffer.\n");
 		return (status);
@@ -1386,11 +1361,9 @@ amdvi_set_dte(struct amdvi_domain *domain, struct amdvi_softc *softc,
 	if (amdvi_dev_allow_ex(softc, devid))
 		dte.allow_ex = 1;
 
-#ifdef AMDVI_ATS_ENABLE
 	/* If IOMMU and device support IOTLB, enable it. */
-	if (enable && amdvi_dev_support_iotlb(softc, devid) && softc->iotlb)
+	if (enable && amdvi_dev_support_iotlb(softc, devid))
 		dte.iotlb_enable = 1;
-#endif
 
 	/* Avoid duplicate I/O faults. */
 	dte.sup_second_io_fault = 1;
@@ -1435,10 +1408,8 @@ amdvi_inv_device(struct amdvi_softc *softc, uint16_t devid)
 	amdvi_cmd_inv_dte(softc, devid);
 	if (has_alias && alias_id != devid)
 		amdvi_cmd_inv_dte(softc, alias_id);
-#ifdef AMDVI_ATS_ENABLE
 	if (amdvi_dev_support_iotlb(softc, devid))
 		amdvi_cmd_inv_iotlb(softc, devid);
-#endif
 	amdvi_wait(softc);
 }
 
