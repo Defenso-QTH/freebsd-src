@@ -26,12 +26,12 @@
 .\" OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
 .\" SUCH DAMAGE.
 .\"
-.Dd July 15, 2025
+.Dd December 30, 2026
 .Dt ATH3KFW 8
 .Os
 .Sh NAME
 .Nm ath3kfw
-.Nd load firmware for Atheros AR3011/AR3012 Bluetooth USB devices
+.Nd load firmware for Atheros and Qualcomm Bluetooth USB devices
 .Sh SYNOPSIS
 .Nm
 .Op Fl DI
@@ -48,13 +48,20 @@ device.
 .Pp
 This utility will
 .Em only
-work with Atheros AR3011 and AR3012 chip based Bluetooth USB devices.
+work with Bluetooth USB devices based on the Atheros AR3011,
+Atheros AR3012 and Qualcomm WCN6855 chips.
 The identification is currently based on USB vendor ID/product ID pair.
-The vendor ID should be 0x0cf3
+For Atheros chips, the vendor ID should be 0x0cf3
 .Pq Dv USB_VENDOR_ATHEROS2
 and the product ID should be one of the supported devices.
+For the WCN6855, the vendor ID should be 0x10ab and the product ID 0x9309.
 .Pp
 Firmware files are available in the linux-firmware RPM.
+The files for the WCN6855 are installed by the
+.Pa comms/qcabt-firmware
+port, and
+.Xr devd 8
+loads them when the device is attached.
 .Pp
 The
 .Nm
