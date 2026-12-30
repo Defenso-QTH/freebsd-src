@@ -83,6 +83,7 @@ static struct ath3k_devid ath3k_list[] = {
 	{ .vendor_id = 0x0CF3, .product_id = 0x817a, .is_3012 = 1 },
 	{ .vendor_id = 0x0cf3, .product_id = 0xe004, .is_3012 = 1 },
 	{ .vendor_id = 0x0cf3, .product_id = 0xe005, .is_3012 = 1 },
+	{ .vendor_id = 0x0cf3, .product_id = 0xe006, .is_3012 = 1 },
 	{ .vendor_id = 0x0cf3, .product_id = 0xe003, .is_3012 = 1 },
 	{ .vendor_id = 0x13d3, .product_id = 0x3362, .is_3012 = 1 },
 	{ .vendor_id = 0x13d3, .product_id = 0x3375, .is_3012 = 1 },
@@ -192,7 +193,7 @@ ath3k_init_firmware(libusb_device_handle *hdl, const char *file_prefix)
 	}
 
 	/* Load in the firmware */
-	ret = ath3k_load_fwfile(hdl, &fw);
+	ret = ath3k_load_fwfile(hdl, &fw, FW_HDR_SIZE, 0);
 
 	/* free it */
 	ath3k_fw_free(&fw);
@@ -374,7 +375,10 @@ main(int argc, char *argv[])
 	if (firmware_path == NULL)
 		firmware_path = strdup(_DEFAULT_ATH3K_FIRMWARE_PATH);
 
-	if (is_3012) {
+	r = 0;
+	if (d.idVendor == 0x10ab && d.idProduct == 0x9309) {
+		r = ath3k_init_wcn6855(hdl, firmware_path);
+	} else if (is_3012) {
 		(void) ath3k_init_ar3012(hdl, firmware_path);
 	} else {
 		(void) ath3k_init_firmware(hdl, firmware_path);
@@ -389,4 +393,5 @@ main(int argc, char *argv[])
 
 	libusb_exit(ctx);
 	ctx = NULL;
+	return (r == 0 ? 0 : 1);
 }

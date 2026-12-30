@@ -50,8 +50,15 @@
 #define	BULK_SIZE			4096
 #define	FW_HDR_SIZE			20
 
+#define	QCA_PATCH_HDR_SIZE		40
+#define	QCA_NVM_HDR_SIZE		4
+#define	QCA_HDR_DELAY			20000	/* us */
+#define	QCA_LOADED			(ATH3K_PATCH_UPDATE | ATH3K_SYSCFG_UPDATE)
+#define	QCA_ROM_WCN6855			0x00130201
+#define	QCA_RAM_GF			0x400c1211
+
 extern	int ath3k_load_fwfile(struct libusb_device_handle *hdl,
-	    const struct ath3k_firmware *fw);
+	    const struct ath3k_firmware *fw, int hdr_size, useconds_t delay);
 extern	int ath3k_get_state(struct libusb_device_handle *hdl,
 	    unsigned char *state);
 extern	int ath3k_get_version(struct libusb_device_handle *hdl,
@@ -60,5 +67,7 @@ extern	int ath3k_load_patch(libusb_device_handle *hdl, const char *fw_path);
 extern	int ath3k_load_syscfg(libusb_device_handle *hdl, const char *fw_path);
 extern	int ath3k_set_normal_mode(libusb_device_handle *hdl);
 extern	int ath3k_switch_pid(libusb_device_handle *hdl);
+extern	int ath3k_init_wcn6855(libusb_device_handle *hdl,
+	    const char *fw_path);
 
 #endif

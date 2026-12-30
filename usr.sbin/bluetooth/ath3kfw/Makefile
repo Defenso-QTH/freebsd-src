@@ -1,4 +1,6 @@
 PACKAGE=	bluetooth
+CONFS=		ath3kfw.conf
+CONFSDIR=	/etc/devd
 PROG=		ath3kfw
 MAN=		ath3kfw.8
 LIBADD+=	usb
