@@ -48,14 +48,14 @@
 
 int
 ath3k_load_fwfile(struct libusb_device_handle *hdl,
-    const struct ath3k_firmware *fw)
+    const struct ath3k_firmware *fw, int hdr_size, useconds_t delay)
 {
 	int size, count, sent = 0;
 	int ret, r;
 
 	count = fw->len;
 
-	size = XMIN(count, FW_HDR_SIZE);
+	size = XMIN(count, hdr_size);
 
 	ath3k_debug("%s: file=%s, size=%d\n",
 	    __func__, fw->fwname, count);
@@ -80,6 +80,10 @@ ath3k_load_fwfile(struct libusb_device_handle *hdl,
 
 	sent += size;
 	count -= size;
+
+	/* Some devices need time to get ready for the bulk transfers. */
+	if (delay != 0)
+		usleep(delay);
 
 	/* Load in the rest of the data */
 	while (count) {
@@ -224,7 +228,7 @@ ath3k_load_patch(libusb_device_handle *hdl, const char *fw_path)
 	}
 
 	/* Load in the firmware */
-	ret = ath3k_load_fwfile(hdl, &fw);
+	ret = ath3k_load_fwfile(hdl, &fw, FW_HDR_SIZE, 0);
 
 	/* free it */
 	ath3k_fw_free(&fw);
@@ -285,7 +289,7 @@ ath3k_load_syscfg(libusb_device_handle *hdl, const char *fw_path)
 		return (-1);
 	}
 
-	ret = ath3k_load_fwfile(hdl, &fw);
+	ret = ath3k_load_fwfile(hdl, &fw, FW_HDR_SIZE, 0);
 
 	ath3k_fw_free(&fw);
 	return (ret);
@@ -353,4 +357,112 @@ ath3k_switch_pid(libusb_device_handle *hdl)
 	}
 
 	return (ret == 0);
+}
+
+static int
+ath3k_load_qca_patch(libusb_device_handle *hdl, const char *fw_path,
+    const struct ath3k_version *ver)
+{
+	char fwname[FILENAME_MAX];
+	struct ath3k_firmware fw;
+	uint32_t rom;
+	int ret;
+
+	snprintf(fwname, sizeof(fwname), "%s/rampatch_usb_%08x.bin", fw_path,
+	    ver->rom_version);
+	if (ath3k_fw_read(&fw, fwname) <= 0)
+		return (-1);
+
+	ret = -1;
+	rom = 0;
+	if (fw.len > QCA_PATCH_HDR_SIZE)
+		rom = (uint32_t)le16dec(fw.buf + 16) << 16 |
+		    le16dec(fw.buf + 18);
+	if (rom == ver->rom_version &&
+	    le16dec(fw.buf + 20) > ver->build_version)
+		ret = ath3k_load_fwfile(hdl, &fw, QCA_PATCH_HDR_SIZE,
+		    QCA_HDR_DELAY);
+	else
+		ath3k_err("%s: not valid for this device\n", fwname);
+	ath3k_fw_free(&fw);
+	return (ret);
+}
+
+static int
+ath3k_load_qca_nvm(libusb_device_handle *hdl, const char *fw_path)
+{
+	char fwname[FILENAME_MAX];
+	struct ath3k_firmware fw;
+	struct ath3k_version ver;
+	int ret;
+
+	/* The patch sets the RAM version, which selects the settings. */
+	if (ath3k_get_version(hdl, &ver) == 0)
+		return (-1);
+	snprintf(fwname, sizeof(fwname), "%s/nvm_usb_%08x%s.bin", fw_path,
+	    ver.rom_version, ver.ram_version == QCA_RAM_GF ? "_gf" : "");
+	if (ath3k_fw_read(&fw, fwname) <= 0)
+		return (-1);
+
+	ret = -1;
+	if (fw.len > QCA_NVM_HDR_SIZE && fw.buf[0] == 0x02 &&
+	    (le32dec(fw.buf) >> 8) == (uint32_t)fw.len - QCA_NVM_HDR_SIZE)
+		ret = ath3k_load_fwfile(hdl, &fw, QCA_NVM_HDR_SIZE,
+		    QCA_HDR_DELAY);
+	else
+		ath3k_err("%s: not valid\n", fwname);
+	ath3k_fw_free(&fw);
+	return (ret);
+}
+
+/*
+ * The WCN6855 works without its firmware, so ng_ubt(4) is attached to it.
+ */
+int
+ath3k_init_wcn6855(libusb_device_handle *hdl, const char *fw_path)
+{
+	struct ath3k_version ver;
+	unsigned char state;
+	int ret;
+
+	if (ath3k_get_state(hdl, &state) == 0 ||
+	    ath3k_get_version(hdl, &ver) == 0)
+		return (-1);
+	if ((state & QCA_LOADED) == QCA_LOADED) {
+		ath3k_info("Firmware has already been downloaded\n");
+		return (0);
+	}
+	if (ver.rom_version != QCA_ROM_WCN6855) {
+		ath3k_err("Unknown ROM version 0x%08x\n", ver.rom_version);
+		return (-1);
+	}
+
+	if (libusb_kernel_driver_active(hdl, 0) == 1 &&
+	    (ret = libusb_detach_kernel_driver(hdl, 0)) != 0) {
+		ath3k_err("Can't detach the kernel driver: %s\n",
+		    libusb_strerror(ret));
+		return (-1);
+	}
+	ret = libusb_claim_interface(hdl, 0);
+	if (ret != 0)
+		ath3k_err("Can't claim the interface: %s\n",
+		    libusb_strerror(ret));
+	if (ret == 0 && (state & ATH3K_PATCH_UPDATE) == 0)
+		ret = ath3k_load_qca_patch(hdl, fw_path, &ver);
+	if (ret == 0 && (state & ATH3K_SYSCFG_UPDATE) == 0)
+		ret = ath3k_load_qca_nvm(hdl, fw_path);
+
+	/* The device restarts by itself with the new firmware. */
+	usleep(500000);
+	(void)libusb_release_interface(hdl, 0);
+
+	/* Ask the kernel driver to probe and attach the device again. */
+	if (libusb_reset_device(hdl) != 0) {
+		ath3k_err("Can't reset the device\n");
+		return (-1);
+	}
+	if (ret != 0)
+		return (-1);
+	ath3k_info("Firmware download complete\n");
+	return (0);
 }
