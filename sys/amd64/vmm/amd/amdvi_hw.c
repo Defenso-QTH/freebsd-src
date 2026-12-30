@@ -30,11 +30,14 @@
 #include <sys/systm.h>
 #include <sys/bus.h>
 #include <sys/kernel.h>
+#include <sys/lock.h>
 #include <sys/module.h>
 #include <sys/malloc.h>
 #include <sys/pcpu.h>
+#include <sys/queue.h>
 #include <sys/rman.h>
 #include <sys/smp.h>
+#include <sys/sx.h>
 #include <sys/sysctl.h>
 
 #include <vm/vm.h>
@@ -42,6 +45,8 @@
 
 #include <dev/pci/pcivar.h>
 #include <dev/pci/pcireg.h>
+
+#include <x86/apicvar.h>
 
 #include <machine/atomic.h>
 #include <machine/resource.h>
@@ -105,6 +110,13 @@ SYSCTL_INT(_hw_vmm_amdvi, OID_AUTO, disable_io_fault, CTLFLAG_RDTUN,
     &amdvi_disable_io_fault, 0, NULL);
 TUNABLE_INT("hw.vmm.amdvi.disable_io_fault", &amdvi_disable_io_fault);
 
+/* Enable per-device interrupt remapping for passthrough MSI. */
+static int amdvi_enable_intrmap = 1;
+SYSCTL_INT(_hw_vmm_amdvi, OID_AUTO, intrmap, CTLFLAG_RDTUN,
+    &amdvi_enable_intrmap, 0,
+    "Enable per-device AMD-Vi interrupt remapping for passthrough MSI");
+TUNABLE_INT("hw.vmm.amdvi.intrmap", &amdvi_enable_intrmap);
+
 static uint32_t amdvi_dom_id = 0;	/* 0 is reserved for host. */
 SYSCTL_UINT(_hw_vmm_amdvi, OID_AUTO, domain_id, CTLFLAG_RD,
     &amdvi_dom_id, 0, NULL);
@@ -120,6 +132,18 @@ CTASSERT(PCI_NUM_DEV_MAX == 0x10000);
 CTASSERT(AMDVI_DTE_TABLE_SIZE == 0x200000);
 static struct amdvi_dte *amdvi_dte;
 static int amdvi_dte_refs;
+
+struct amdvi_intmap {
+	uint16_t		devid;
+	bool			x2apic;
+	void			*table;
+	vm_paddr_t		table_pa;
+	LIST_ENTRY(amdvi_intmap) next;
+};
+static LIST_HEAD(, amdvi_intmap) amdvi_intmap_head =
+    LIST_HEAD_INITIALIZER(amdvi_intmap_head);
+static struct sx amdvi_ir_lock;
+SX_SYSINIT(amdvi_ir_lock, &amdvi_ir_lock, "amdvi_ir");
 
 static SLIST_HEAD (, amdvi_domain) dom_head;
 
@@ -387,7 +411,6 @@ amdvi_cmd_inv_all(struct amdvi_softc *softc)
 	amdvi_update_cmd_tail(softc);
 }
 
-#ifdef notyet				/* For Interrupt Remap. */
 static void
 amdvi_cmd_inv_intr_map(struct amdvi_softc *softc,
 		       uint16_t devid)
@@ -402,7 +425,6 @@ amdvi_cmd_inv_intr_map(struct amdvi_softc *softc,
 	device_printf(softc->dev, "Invalidate INTR map of devID 0x%x\n", devid);
 #endif
 }
-#endif
 
 /* Invalidate domain using INVALIDATE_IOMMU_PAGES command. */
 static void
@@ -909,6 +931,9 @@ amdvi_setup_hw(struct amdvi_softc *softc)
 		device_printf(dev, "PCI capability.\n");
 		return (status);
 	}
+	softc->irte_x2apic = amdvi_enable_intrmap && x2apic_mode &&
+	    (softc->ext_feature & AMDVI_EX_FEA_XTSUP) != 0 &&
+	    (softc->ext_feature & AMDVI_EX_FEA_GASUP) != 0;
 	amdvi_hw_enable_iotlb(softc);
 	if ((status = amdvi_init_cmd(softc)) != 0) {
 		device_printf(dev, "Couldn't configure command buffer.\n");
@@ -966,8 +991,20 @@ amdvi_teardown_hw(struct amdvi_softc *softc)
 	}
 
 	if (amdvi_dte_refs > 0 && --amdvi_dte_refs == 0) {
-		free(amdvi_dte, M_AMDVI);
+		struct amdvi_intmap *im, *tmp;
+		struct amdvi_dte *dte;
+
+		sx_xlock(&amdvi_ir_lock);
+		LIST_FOREACH_SAFE(im, &amdvi_intmap_head, next, tmp) {
+			LIST_REMOVE(im, next);
+			free(im->table, M_AMDVI);
+			free(im, M_AMDVI);
+		}
+		dte = amdvi_dte;
 		amdvi_dte = NULL;
+		sx_xunlock(&amdvi_ir_lock);
+
+		free(dte, M_AMDVI);
 	}
 
 	return (0);
@@ -1309,6 +1346,222 @@ amdvi_dev_allow_ex(struct amdvi_softc *softc, uint16_t devid)
 	return (false);
 }
 
+static struct amdvi_intmap *
+amdvi_intmap_find_locked(uint16_t devid)
+{
+	struct amdvi_intmap *im;
+
+	sx_assert(&amdvi_ir_lock, SA_XLOCKED);
+	LIST_FOREACH(im, &amdvi_intmap_head, next) {
+		if (im->devid == devid)
+			return (im);
+	}
+	return (NULL);
+}
+
+static void
+amdvi_write_one_dte_intmap(uint16_t devid, const struct amdvi_intmap *im)
+{
+	union {
+		struct amdvi_dte dte;
+		uint64_t qw[4];
+	} u;
+	uint64_t *dst_qw;
+
+	CTASSERT(sizeof(u) == sizeof(struct amdvi_dte));
+
+	/*
+	 * All interrupt remapping fields (IV, IntTabLen, IG, IntTabRoot,
+	 * IntCtl) reside in qword 2 of the 32-byte DTE.  Update qword 2
+	 * atomically so active DMA translation in qword 0 is undisturbed.
+	 */
+	dst_qw = (uint64_t *)&amdvi_dte[devid];
+	bzero(&u, sizeof(u));
+	u.qw[2] = atomic_load_64(&dst_qw[2]);
+
+	if (im != NULL) {
+		u.dte.intmap_valid = 1;
+		u.dte.intmap_len = AMDVI_INTRMAP_LEN;
+		u.dte.intmap_ign = 0;
+		u.dte.intmap_base = im->table_pa >> 6;
+		u.dte.intr_ctrl = AMDVI_DTE_INTCTL_MAP;
+	} else {
+		u.dte.intmap_valid = 0;
+		u.dte.intmap_len = 0;
+		u.dte.intmap_ign = 0;
+		u.dte.intmap_base = 0;
+		u.dte.intr_ctrl = AMDVI_DTE_INTCTL_ABORT;
+	}
+
+	atomic_store_rel_64(&dst_qw[2], u.qw[2]);
+}
+
+static void
+amdvi_write_dte_intmap(struct amdvi_softc *softc, uint16_t devid,
+    const struct amdvi_intmap *im)
+{
+	uint16_t alias_id = 0;
+	uint8_t cfg_data = 0;
+	bool has_alias = false;
+
+	amdvi_lookup_dev_cfg(softc, devid, &cfg_data, &has_alias, &alias_id);
+	amdvi_write_one_dte_intmap(devid, im);
+	if (has_alias && alias_id != devid)
+		amdvi_write_one_dte_intmap(alias_id, im);
+}
+
+static void
+amdvi_inv_intmap(struct amdvi_softc *softc, uint16_t devid)
+{
+	uint16_t alias_id = 0;
+	uint8_t cfg_data = 0;
+	bool has_alias = false;
+
+	KASSERT(softc != NULL, ("softc is NULL"));
+	if ((softc->ctrl->control & AMDVI_CTRL_EN) == 0)
+		return;
+
+	amdvi_lookup_dev_cfg(softc, devid, &cfg_data, &has_alias, &alias_id);
+	amdvi_cmd_inv_dte(softc, devid);
+	amdvi_cmd_inv_intr_map(softc, devid);
+	if (has_alias && alias_id != devid) {
+		amdvi_cmd_inv_dte(softc, alias_id);
+		amdvi_cmd_inv_intr_map(softc, alias_id);
+	}
+	amdvi_wait(softc);
+}
+
+static int
+amdvi_map_msi(void *arg __unused, device_t dev __unused, uint16_t devid,
+    uint16_t guest_idx, uint32_t host_apic_id, uint8_t host_vec, int numvec)
+{
+	struct amdvi_softc *softc;
+	struct amdvi_intmap *im;
+	size_t table_sz;
+	void *table;
+	int i;
+
+	if (!amdvi_enable_intrmap)
+		return (EOPNOTSUPP);
+	if (numvec <= 0 || numvec > 32)
+		return (EINVAL);
+	if (guest_idx >= AMDVI_INTRMAP_ENTRIES ||
+	    numvec > AMDVI_INTRMAP_ENTRIES - guest_idx ||
+	    ((guest_idx & 0xffU) + (u_int)numvec) > 256)
+		return (EINVAL);
+	if ((u_int)host_vec + (u_int)numvec > 256)
+		return (EINVAL);
+
+	softc = amdvi_find_iommu(devid);
+	if (softc == NULL)
+		return (ENXIO);
+	if (!softc->irte_x2apic && host_apic_id > 0xffU)
+		return (EOPNOTSUPP);
+
+	table_sz = AMDVI_INTRMAP_ENTRIES * (softc->irte_x2apic ?
+	    sizeof(struct amdvi_irte128_x2) : sizeof(struct amdvi_irte32));
+
+	sx_xlock(&amdvi_ir_lock);
+	if (amdvi_dte == NULL) {
+		sx_xunlock(&amdvi_ir_lock);
+		return (ENXIO);
+	}
+	im = amdvi_intmap_find_locked(devid);
+	if (im == NULL) {
+		table = contigmalloc(table_sz, M_AMDVI, M_WAITOK | M_ZERO,
+		    0, AMDVI_INTRMAP_MAXADDR, AMDVI_INTRMAP_ALIGN, 0);
+		if (table == NULL) {
+			sx_xunlock(&amdvi_ir_lock);
+			return (ENOMEM);
+		}
+		im = malloc(sizeof(*im), M_AMDVI, M_WAITOK | M_ZERO);
+		im->devid = devid;
+		im->x2apic = softc->irte_x2apic;
+		im->table = table;
+		im->table_pa = vtophys(table);
+		KASSERT((im->table_pa & 0x3f) == 0,
+		    ("IntTab PA %#jx not 64-byte aligned",
+		    (uintmax_t)im->table_pa));
+		LIST_INSERT_HEAD(&amdvi_intmap_head, im, next);
+	} else {
+		/*
+		 * Disable remapping while reprogramming an existing table so
+		 * no stale entry can be observed mid-update.
+		 */
+		amdvi_write_dte_intmap(softc, devid, NULL);
+		amdvi_inv_intmap(softc, devid);
+		bzero(im->table, table_sz);
+	}
+
+	if (im->x2apic) {
+		struct amdvi_irte128_x2 *irt = im->table;
+
+		for (i = 0; i < numvec; i++) {
+			struct amdvi_irte128_x2 *e = &irt[guest_idx + i];
+
+			e->sup_iopf = 0;
+			e->int_type = AMDVI_IRTE_INTTYPE_FIXED;
+			e->rq_eoi = 0;
+			e->dm = AMDVI_IRTE_DM_PHYSICAL;
+			e->guest_mode = 0;
+			e->dest_lo = host_apic_id & 0xffffffU;
+			e->vector = (uint8_t)(host_vec + i);
+			e->dest_hi = (host_apic_id >> 24) & 0xffU;
+			atomic_thread_fence_rel();
+			e->remap_en = 1;
+		}
+	} else {
+		struct amdvi_irte32 *irt = im->table;
+
+		for (i = 0; i < numvec; i++) {
+			struct amdvi_irte32 *e = &irt[guest_idx + i];
+
+			e->sup_iopf = 0;
+			e->int_type = AMDVI_IRTE_INTTYPE_FIXED;
+			e->rq_eoi = 0;
+			e->dm = AMDVI_IRTE_DM_PHYSICAL;
+			e->guest_mode = 0;
+			e->dest = host_apic_id & 0xffU;
+			e->vector = (uint8_t)(host_vec + i);
+			atomic_thread_fence_rel();
+			e->remap_en = 1;
+		}
+	}
+
+	atomic_thread_fence_rel();
+	amdvi_write_dte_intmap(softc, devid, im);
+	amdvi_inv_intmap(softc, devid);
+	sx_xunlock(&amdvi_ir_lock);
+
+	return (0);
+}
+
+static int
+amdvi_unmap_msi(void *arg __unused, device_t dev __unused, uint16_t devid)
+{
+	struct amdvi_softc *softc;
+	struct amdvi_intmap *im;
+
+	sx_xlock(&amdvi_ir_lock);
+	im = amdvi_intmap_find_locked(devid);
+	if (im == NULL) {
+		sx_xunlock(&amdvi_ir_lock);
+		return (0);
+	}
+	LIST_REMOVE(im, next);
+
+	softc = amdvi_find_iommu(devid);
+	if (softc != NULL && amdvi_dte != NULL) {
+		amdvi_write_dte_intmap(softc, devid, NULL);
+		amdvi_inv_intmap(softc, devid);
+	}
+	sx_xunlock(&amdvi_ir_lock);
+
+	free(im->table, M_AMDVI);
+	free(im, M_AMDVI);
+	return (0);
+}
+
 static void
 amdvi_write_one_dte(uint16_t devid, const struct amdvi_dte *src)
 {
@@ -1379,18 +1632,31 @@ amdvi_set_dte(struct amdvi_domain *domain, struct amdvi_softc *softc,
 	 */
 	dte.pt_valid = 1;
 
+	sx_xlock(&amdvi_ir_lock);
 	if (enable) {
+		struct amdvi_intmap *im;
+
 		if (domain->ptp != NULL) {
 			dte.pt_base = vtophys(domain->ptp) >> 12;
 			dte.pt_level = domain->ptp_level;
 		}
 		dte.read_allow = 1;
 		dte.write_allow = 1;
+
+		im = amdvi_intmap_find_locked(devid);
+		if (im != NULL) {
+			dte.intmap_valid = 1;
+			dte.intmap_len = AMDVI_INTRMAP_LEN;
+			dte.intmap_ign = 0;
+			dte.intmap_base = im->table_pa >> 6;
+			dte.intr_ctrl = AMDVI_DTE_INTCTL_MAP;
+		}
 	}
 
 	amdvi_write_one_dte(devid, &dte);
 	if (has_alias && alias_id != devid)
 		amdvi_write_one_dte(alias_id, &dte);
+	sx_xunlock(&amdvi_ir_lock);
 }
 
 static void
@@ -1468,6 +1734,7 @@ amdvi_remove_device(void *arg, device_t dev __unused, uint16_t devid)
 	softc = amdvi_find_iommu(devid);
 	if (softc == NULL)
 		return (ENXIO);
+	amdvi_unmap_msi(arg, dev, devid);
 	amdvi_set_dte(domain, softc, devid, false);
 	amdvi_inv_device(softc, devid);
 	return (0);
@@ -1509,6 +1776,8 @@ amdvi_enable(void)
 
 		val = ctrl->control;
 		val &= ~(AMDVI_CTRL_DEVTABSEG_MASK | AMDVI_CTRL_INV_MASK |
+		    AMDVI_CTRL_GAM_MASK | AMDVI_CTRL_NUMINTRREMAP_MASK |
+		    AMDVI_CTRL_GAE | AMDVI_CTRL_XTEN | AMDVI_CTRL_INTCAPXTEN |
 		    AMDVI_CTRL_HTT | AMDVI_CTRL_PPW | AMDVI_CTRL_RPPW |
 		    AMDVI_CTRL_COH | AMDVI_CTRL_ISOC);
 		val |= (AMDVI_CTRL_EN |
@@ -1516,6 +1785,8 @@ amdvi_enable(void)
 		    AMDVI_CTRL_ELOG |
 		    AMDVI_CTRL_ELOGINT |
 		    AMDVI_CTRL_INV_TO_1S);
+		if (softc->irte_x2apic)
+			val |= AMDVI_CTRL_GAE | AMDVI_CTRL_XTEN;
 
 		if (softc->ivhd_flag & IVHD_FLAG_COH)
 			val |= AMDVI_CTRL_COH;
@@ -1555,7 +1826,8 @@ amdvi_disable(void)
 		KASSERT(ctrl, ("ctrl is NULL\n"));
 
 		ctrl->control &= ~(AMDVI_CTRL_EN | AMDVI_CTRL_CMD |
-		    AMDVI_CTRL_ELOG | AMDVI_CTRL_ELOGINT);
+		    AMDVI_CTRL_ELOG | AMDVI_CTRL_ELOGINT |
+		    AMDVI_CTRL_GAE | AMDVI_CTRL_XTEN);
 	}
 }
 
@@ -1582,4 +1854,6 @@ const struct iommu_ops iommu_ops_amd = {
 	.add_device = amdvi_add_device,
 	.remove_device = amdvi_remove_device,
 	.invalidate_tlb = amdvi_invalidate_tlb,
+	.map_msi = amdvi_map_msi,
+	.unmap_msi = amdvi_unmap_msi,
 };

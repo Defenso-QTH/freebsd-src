@@ -53,7 +53,7 @@
  */
 #define AMDVI_EX_FEA_PREFSUP	BIT(0)	/* Prefetch command support. */
 #define AMDVI_EX_FEA_PPRSUP	BIT(1)	/* PPR support */
-#define AMDVI_EX_FEA_XTSUP	BIT(2)	/* Reserved */
+#define AMDVI_EX_FEA_XTSUP	BIT(2)	/* x2APIC support. */
 #define AMDVI_EX_FEA_NXSUP	BIT(3)	/* No-execute. */
 #define AMDVI_EX_FEA_GTSUP	BIT(4)	/* Guest translation support. */
 #define AMDVI_EX_FEA_EFRW	BIT(5)	/* Reserved */
@@ -107,6 +107,57 @@ struct amdvi_dte {
 	uint64_t :64;			/* Reserved[255:192] */
 } __attribute__((__packed__));
 CTASSERT(sizeof(struct amdvi_dte) == 32);
+
+/* DTE interrupt control (intr_ctrl[1:0]). */
+#define AMDVI_DTE_INTCTL_ABORT	0x0	/* Target Abort. */
+#define AMDVI_DTE_INTCTL_PASS	0x1	/* Forward unmapped. */
+#define AMDVI_DTE_INTCTL_MAP	0x2	/* Forward remapped via IntTab. */
+
+/*
+ * Interrupt Remapping Table Entry (IRTE) formats.
+ */
+/* 32-bit IRTE (CTRL.GAEn = 0). */
+struct amdvi_irte32 {
+	uint32_t remap_en:1;		/* Entry valid (0 = Target Abort). */
+	uint32_t sup_iopf:1;		/* Suppress IO_PAGE_FAULT events. */
+	uint32_t int_type:3;		/* Delivery mode (0 = Fixed). */
+	uint32_t rq_eoi:1;		/* Request EOI (level-triggered). */
+	uint32_t dm:1;			/* Destination mode (0 = Physical). */
+	uint32_t guest_mode:1;		/* MBZ. */
+	uint32_t dest:8;		/* Destination APIC ID [7:0]. */
+	uint32_t vector:8;		/* Interrupt vector. */
+	uint32_t :8;			/* Reserved. */
+} __attribute__((__packed__));
+CTASSERT(sizeof(struct amdvi_irte32) == 4);
+
+/* 128-bit IRTE (CTRL.GAEn = 1, CTRL.XTEn = 1, GuestMode = 0). */
+struct amdvi_irte128_x2 {
+	uint32_t remap_en:1;		/* Entry valid (0 = Target Abort). */
+	uint32_t sup_iopf:1;		/* Suppress IO_PAGE_FAULT events. */
+	uint32_t int_type:3;		/* Delivery mode (0 = Fixed). */
+	uint32_t rq_eoi:1;		/* Request EOI (level-triggered). */
+	uint32_t dm:1;			/* Destination mode (0 = Physical). */
+	uint32_t guest_mode:1;		/* MBZ. */
+	uint32_t dest_lo:24;		/* Destination APIC ID [23:0]. */
+	uint32_t :32;			/* Reserved. */
+	uint32_t vector:8;		/* Interrupt vector. */
+	uint32_t :24;			/* Reserved. */
+	uint32_t :24;			/* Reserved. */
+	uint32_t dest_hi:8;		/* Destination APIC ID [31:24]. */
+} __attribute__((__packed__));
+CTASSERT(sizeof(struct amdvi_irte128_x2) == 16);
+
+#define AMDVI_IRTE_INTTYPE_FIXED	0
+#define AMDVI_IRTE_DM_PHYSICAL		0
+
+/*
+ * Per-device IntTab covers 512 entries (IntTabLen = 9): Fixed (0..255) and
+ * Lowest Priority (256..511) MSI delivery modes.
+ */
+#define AMDVI_INTRMAP_LEN		9
+#define AMDVI_INTRMAP_ENTRIES		(1U << AMDVI_INTRMAP_LEN)
+#define AMDVI_INTRMAP_ALIGN		128
+#define AMDVI_INTRMAP_MAXADDR		((1ULL << 52) - 1)
 
 /*
  * IOMMU command entry.
@@ -312,6 +363,16 @@ CTASSERT(sizeof(struct amdvi_ctrl) == AMDVI_MMIO_V1_SIZE);
 /* Device table segmentation (bits [36:34] of control register). */
 #define AMDVI_CTRL_DEVTABSEG_MASK	(7ULL << 34)
 
+/* Guest APIC mode (bits [27:25] of control register). */
+#define AMDVI_CTRL_GAM_MASK		(7ULL << 25)
+
+/* Interrupt remapping table size mode (bits [44:43] of control register). */
+#define AMDVI_CTRL_NUMINTRREMAP_MASK	(3ULL << 43)
+
+/* x2APIC support (bits [51:50] of control register). */
+#define AMDVI_CTRL_XTEN			BIT(50)
+#define AMDVI_CTRL_INTCAPXTEN		BIT(51)
+
 /*
  * Max number of PCI devices.
  * 256 bus x 32 slot/devices x 8 functions.
@@ -397,6 +458,7 @@ struct amdvi_softc {
 	device_t 	pci_dev;	/* IOMMU PCI function device. */
 	enum IvrsType   ivhd_type;	/* IOMMU IVHD type. */
 	bool		iotlb;		/* IOTLB supported by IOMMU */
+	bool		irte_x2apic;	/* Use 128-bit x2APIC IRTEs */
 	struct amdvi_cmd *cmd;		/* Command descriptor area. */
 	int 		cmd_max;	/* Max number of commands. */
 	uint64_t	cmp_data;	/* Command completion write back. */
