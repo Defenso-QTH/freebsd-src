@@ -72,8 +72,9 @@ static void amdvi_print_dev_cap(struct amdvi_softc *softc);
 MALLOC_DEFINE(M_AMDVI, "amdvi", "amdvi");
 
 extern device_t *ivhd_devs;
-
 extern int ivhd_count;
+extern struct ivmd_dev_cfg *ivmd_list;
+extern int ivmd_count;
 SYSCTL_INT(_hw_vmm_amdvi, OID_AUTO, count, CTLFLAG_RDTUN, &ivhd_count,
     0, NULL);
 
@@ -714,6 +715,7 @@ static int
 amdvi_init_dte(struct amdvi_softc *softc)
 {
 	struct amdvi_ctrl *ctrl;
+	int i;
 
 	if (amdvi_dte == NULL) {
 		amdvi_dte = contigmalloc(AMDVI_DTE_TABLE_SIZE, M_AMDVI,
@@ -726,6 +728,23 @@ amdvi_init_dte(struct amdvi_softc *softc)
 	ctrl = softc->ctrl;
 	ctrl->dte.base = vtophys(amdvi_dte) / PAGE_SIZE;
 	ctrl->dte.size = 0x1FF;		/* 2MB device table. */
+
+	/* Configure IOMMU exclusion range if requested by ACPI IVMD. */
+	for (i = 0; i < ivmd_count; i++) {
+		if (ivmd_list[i].pci_seg == softc->pci_seg &&
+		    (ivmd_list[i].flags & ACPI_IVMD_EXCLUSION_RANGE) != 0 &&
+		    ivmd_list[i].len > 0) {
+			uint64_t start = trunc_page(ivmd_list[i].addr);
+			uint64_t end = round_page(ivmd_list[i].addr +
+			    ivmd_list[i].len);
+
+			ctrl->excl.base = start >> PAGE_SHIFT;
+			ctrl->excl.limit = (end - PAGE_SIZE) >> PAGE_SHIFT;
+			ctrl->excl.allow = 1;
+			ctrl->excl.enable = 1;
+			break;
+		}
+	}
 
 	return (0);
 }
@@ -1032,10 +1051,14 @@ amdvi_do_inv_domain(uint16_t domain_id, bool create)
 	}
 }
 
+static uint64_t amdvi_update_mapping(struct amdvi_domain *domain,
+    vm_paddr_t gpa, vm_paddr_t hpa, uint64_t size, bool create);
+
 static void *
 amdvi_create_domain(vm_paddr_t maxaddr)
 {
 	struct amdvi_domain *dom;
+	int i;
 
 	dom = malloc(sizeof(struct amdvi_domain), M_AMDVI, M_ZERO | M_WAITOK);
 	dom->id = amdvi_domainId();
@@ -1051,6 +1074,26 @@ amdvi_create_domain(vm_paddr_t maxaddr)
 		dom->ptp = malloc(PAGE_SIZE, M_AMDVI, M_WAITOK | M_ZERO);
 
 	dom->ptp_level = amdvi_ptp_level;
+
+	/*
+	 * If host domain uses page tables, ensure all ACPI IVMD unity/RW
+	 * regions (e.g. BIOS-reserved APU UMA carveouts above Maxmem) are
+	 * identity-mapped.
+	 */
+	if (dom->id == 0 && dom->ptp != NULL) {
+		for (i = 0; i < ivmd_count; i++) {
+			if ((ivmd_list[i].flags & (ACPI_IVMD_UNITY |
+			    ACPI_IVMD_READ | ACPI_IVMD_WRITE)) != 0 &&
+			    ivmd_list[i].len > 0) {
+				vm_paddr_t base = trunc_page(ivmd_list[i].addr);
+				vm_paddr_t end = round_page(ivmd_list[i].addr +
+				    ivmd_list[i].len);
+
+				(void)amdvi_update_mapping(dom, base, base,
+				    end - base, true);
+			}
+		}
+	}
 
 	amdvi_do_inv_domain(dom->id, true);
 	SLIST_INSERT_HEAD(&dom_head, dom, next);
@@ -1276,6 +1319,21 @@ amdvi_lookup_dev_cfg(struct amdvi_softc *softc, uint16_t devid, uint8_t *datap,
 	*alias_idp = alias_id;
 }
 
+static bool
+amdvi_dev_allow_ex(struct amdvi_softc *softc, uint16_t devid)
+{
+	int i;
+
+	for (i = 0; i < ivmd_count; i++) {
+		if (ivmd_list[i].pci_seg == softc->pci_seg &&
+		    (ivmd_list[i].flags & ACPI_IVMD_EXCLUSION_RANGE) != 0 &&
+		    devid >= ivmd_list[i].start_id &&
+		    devid <= ivmd_list[i].end_id)
+			return (true);
+	}
+	return (false);
+}
+
 static void
 amdvi_write_one_dte(uint16_t devid, const struct amdvi_dte *src)
 {
@@ -1324,6 +1382,9 @@ amdvi_set_dte(struct amdvi_domain *domain, struct amdvi_softc *softc,
 	dte.sysmgmt = (cfg_data & ACPI_IVHD_SYSTEM_MGMT) >> 4;
 	dte.lint0_pass = (cfg_data & ACPI_IVHD_LINT0_PASS) != 0;
 	dte.lint1_pass = (cfg_data & ACPI_IVHD_LINT1_PASS) != 0;
+
+	if (amdvi_dev_allow_ex(softc, devid))
+		dte.allow_ex = 1;
 
 #ifdef AMDVI_ATS_ENABLE
 	/* If IOMMU and device support IOTLB, enable it. */
@@ -1386,6 +1447,7 @@ amdvi_add_device(void *arg, device_t dev __unused, uint16_t devid)
 {
 	struct amdvi_domain *domain;
 	struct amdvi_softc *softc;
+	int i;
 
 	domain = (struct amdvi_domain *)arg;
 	KASSERT(domain != NULL, ("domain is NULL"));
@@ -1396,6 +1458,26 @@ amdvi_add_device(void *arg, device_t dev __unused, uint16_t devid)
 	softc = amdvi_find_iommu(devid);
 	if (softc == NULL)
 		return (ENXIO);
+
+	/* Map device-scoped ACPI IVMD unity ranges into translated domains. */
+	if (domain->id != 0 && domain->ptp != NULL) {
+		for (i = 0; i < ivmd_count; i++) {
+			if (ivmd_list[i].pci_seg == softc->pci_seg &&
+			    ivmd_list[i].type != ACPI_IVRS_TYPE_MEMORY1 &&
+			    (ivmd_list[i].flags & ACPI_IVMD_UNITY) != 0 &&
+			    devid >= ivmd_list[i].start_id &&
+			    devid <= ivmd_list[i].end_id &&
+			    ivmd_list[i].len > 0) {
+				vm_paddr_t base = trunc_page(ivmd_list[i].addr);
+				vm_paddr_t end = round_page(ivmd_list[i].addr +
+				    ivmd_list[i].len);
+
+				(void)amdvi_update_mapping(domain, base, base,
+				    end - base, true);
+			}
+		}
+	}
+
 	amdvi_set_dte(domain, softc, devid, true);
 	amdvi_inv_device(softc, devid);
 	return (0);
