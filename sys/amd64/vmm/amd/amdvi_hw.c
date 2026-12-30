@@ -90,7 +90,7 @@ SYSCTL_INT(_hw_vmm_amdvi, OID_AUTO, iotlb_enabled, CTLFLAG_RDTUN,
 TUNABLE_INT("hw.vmm.enable_iotlb", &amdvi_enable_iotlb);
 #endif
 
-static int amdvi_host_ptp = 1;	/* Use page tables for host. */
+static int amdvi_host_ptp = 0;	/* Use 1:1 identity pass-through for host. */
 SYSCTL_INT(_hw_vmm_amdvi, OID_AUTO, host_ptp, CTLFLAG_RDTUN,
     &amdvi_host_ptp, 0, NULL);
 TUNABLE_INT("hw.vmm.amdvi.host_ptp", &amdvi_host_ptp);
@@ -1044,7 +1044,8 @@ amdvi_create_domain(vm_paddr_t maxaddr)
 	printf("Created domain #%d\n", dom->id);
 #endif
 	/*
-	 * Host domain(#0) don't create translation table.
+	 * Host domain(#0) uses 1:1 hardware pass-through (Mode=0) unless
+	 * hw.vmm.amdvi.host_ptp=1 is explicitly set.
 	 */
 	if (dom->id || amdvi_host_ptp)
 		dom->ptp = malloc(PAGE_SIZE, M_AMDVI, M_WAITOK | M_ZERO);
