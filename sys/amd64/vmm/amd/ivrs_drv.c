@@ -51,6 +51,7 @@
 
 device_t *ivhd_devs;			/* IVHD or AMD-Vi device list. */
 int	ivhd_count;			/* Number of IVHD header. */
+static int ivhd_attached;
 /*
  * Cached IVHD header list.
  * Single entry for each IVHD, filtered the legacy one.
@@ -82,7 +83,8 @@ ivrs_hdr_iterate_tbl(ivhd_iter_t iter, void *arg)
 	end = (ACPI_IVRS_HEADER *)((char *)ivrs + ivrs->Header.Length);
 
 	while (ivrs_hdr < end) {
-		if ((uint8_t *)ivrs_hdr + ivrs_hdr->Length > (uint8_t *)end) {
+		if (ivrs_hdr->Length < sizeof(*ivrs_hdr) ||
+		    (uint8_t *)ivrs_hdr + ivrs_hdr->Length > (uint8_t *)end) {
 			printf("AMD-Vi:IVHD/IVMD is corrupted, length : %d\n",
 			    ivrs_hdr->Length);
 			break;
@@ -92,15 +94,19 @@ ivrs_hdr_iterate_tbl(ivhd_iter_t iter, void *arg)
 		case IVRS_TYPE_HARDWARE_LEGACY:	/* Legacy */
 		case IVRS_TYPE_HARDWARE_EFR:
 		case IVRS_TYPE_HARDWARE_MIXED:
-			if (!iter(ivrs_hdr, arg))
+			if (!iter(ivrs_hdr, arg)) {
+				AcpiPutTable((ACPI_TABLE_HEADER *)ivrs);
 				return;
+			}
 			break;
 
 		case ACPI_IVRS_TYPE_MEMORY1:
 		case ACPI_IVRS_TYPE_MEMORY2:
 		case ACPI_IVRS_TYPE_MEMORY3:
-			if (!iter(ivrs_hdr, arg))
+			if (!iter(ivrs_hdr, arg)) {
+				AcpiPutTable((ACPI_TABLE_HEADER *)ivrs);
 				return;
+			}
 
 			break;
 
@@ -111,6 +117,7 @@ ivrs_hdr_iterate_tbl(ivhd_iter_t iter, void *arg)
 		ivrs_hdr = (ACPI_IVRS_HEADER *)((uint8_t *)ivrs_hdr +
 			ivrs_hdr->Length);
 	}
+	AcpiPutTable((ACPI_TABLE_HEADER *)ivrs);
 }
 
 static bool
@@ -360,10 +367,12 @@ ivhd_identify(driver_t *driver, device_t parent)
 		return;
 
 	if (ivrs->Header.Length == 0) {
+		AcpiPutTable((ACPI_TABLE_HEADER *)ivrs);
 		return;
 	}
 
 	ivrs_ivinfo = ivrs->Info;
+	AcpiPutTable((ACPI_TABLE_HEADER *)ivrs);
 	printf("AMD-Vi: IVRS Info VAsize = %d PAsize = %d GVAsize = %d"
 	       " flags:%b\n",
 		REG_BITS(ivrs_ivinfo, 21, 15), REG_BITS(ivrs_ivinfo, 14, 8),
@@ -699,6 +708,7 @@ ivhd_attach(device_t dev)
 		goto fail;
 	}
 
+	ivhd_attached++;
 	return (0);
 
 fail:
@@ -724,6 +734,14 @@ ivhd_detach(device_t dev)
 
 	amdvi_teardown_hw(softc);
 	free(softc->dev_cfg, M_DEVBUF);
+	softc->dev_cfg = NULL;
+	if (--ivhd_attached == 0) {
+		free(ivhd_hdrs, M_DEVBUF);
+		ivhd_hdrs = NULL;
+		free(ivhd_devs, M_DEVBUF);
+		ivhd_devs = NULL;
+		ivhd_count = 0;
+	}
 	return (0);
 }
 
