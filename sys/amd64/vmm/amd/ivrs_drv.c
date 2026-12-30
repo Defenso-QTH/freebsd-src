@@ -51,6 +51,8 @@
 
 device_t *ivhd_devs;			/* IVHD or AMD-Vi device list. */
 int	ivhd_count;			/* Number of IVHD header. */
+struct ivmd_dev_cfg *ivmd_list;		/* IVMD memory range list. */
+int	ivmd_count;			/* Number of IVMD entries. */
 static int ivhd_attached;
 /*
  * Cached IVHD header list.
@@ -133,6 +135,72 @@ ivrs_is_ivhd(UINT8 type)
 	default:
 		return (false);
 	}
+}
+
+static bool
+ivrs_is_ivmd(UINT8 type)
+{
+
+	switch (type) {
+	case ACPI_IVRS_TYPE_MEMORY1:
+	case ACPI_IVRS_TYPE_MEMORY2:
+	case ACPI_IVRS_TYPE_MEMORY3:
+		return (true);
+	default:
+		return (false);
+	}
+}
+
+/* Count the number of AMD-Vi IVMD entries in the system. */
+static int
+ivmd_count_iter(ACPI_IVRS_HEADER *ivrs_he, void *arg)
+{
+	int *count;
+
+	count = (int *)arg;
+	if (ivrs_is_ivmd(ivrs_he->Type) &&
+	    ivrs_he->Length >= sizeof(ACPI_IVRS_MEMORY))
+		(*count)++;
+
+	return (1);
+}
+
+static int
+ivmd_populate_iter(ACPI_IVRS_HEADER *ivrs_he, void *arg)
+{
+	ACPI_IVRS_MEMORY *ivmd;
+	struct ivmd_dev_cfg *cfg;
+	int *idx;
+
+	if (!ivrs_is_ivmd(ivrs_he->Type) ||
+	    ivrs_he->Length < sizeof(ACPI_IVRS_MEMORY))
+		return (1);
+
+	ivmd = (ACPI_IVRS_MEMORY *)ivrs_he;
+	idx = (int *)arg;
+	cfg = &ivmd_list[(*idx)++];
+	cfg->pci_seg = 0;
+	cfg->type = ivmd->Header.Type;
+	cfg->flags = ivmd->Header.Flags;
+	cfg->addr = ivmd->StartAddress;
+	cfg->len = ivmd->MemoryLength;
+
+	switch (ivmd->Header.Type) {
+	case ACPI_IVRS_TYPE_MEMORY1:
+		cfg->start_id = 0;
+		cfg->end_id = PCI_NUM_DEV_MAX - 1;
+		break;
+	case ACPI_IVRS_TYPE_MEMORY2:
+		cfg->start_id = ivmd->Header.DeviceId;
+		cfg->end_id = ivmd->Header.DeviceId;
+		break;
+	case ACPI_IVRS_TYPE_MEMORY3:
+		cfg->start_id = ivmd->Header.DeviceId;
+		cfg->end_id = ivmd->AuxData;
+		break;
+	}
+
+	return (1);
 }
 
 /* Count the number of AMD-Vi devices in the system. */
@@ -431,7 +499,7 @@ ivhd_identify(driver_t *driver, device_t parent)
 	ACPI_TABLE_IVRS *ivrs;
 	ACPI_IVRS_HARDWARE1 *ivhd;
 	ACPI_STATUS status;
-	int i, j, count = 0;
+	int i, j, count = 0, md_count = 0, md_idx = 0;
 	uint32_t ivrs_ivinfo;
 
 	if (acpi_disabled("ivhd"))
@@ -457,6 +525,14 @@ ivhd_identify(driver_t *driver, device_t parent)
 	ivrs_hdr_iterate_tbl(ivhd_count_iter, &count);
 	if (!count)
 		return;
+
+	ivrs_hdr_iterate_tbl(ivmd_count_iter, &md_count);
+	if (md_count > 0) {
+		ivmd_list = malloc(sizeof(*ivmd_list) * md_count, M_DEVBUF,
+		    M_WAITOK | M_ZERO);
+		ivrs_hdr_iterate_tbl(ivmd_populate_iter, &md_idx);
+		ivmd_count = md_idx;
+	}
 
 	ivhd_hdrs = malloc(sizeof(void *) * count, M_DEVBUF,
 		M_WAITOK | M_ZERO);
@@ -811,6 +887,9 @@ ivhd_detach(device_t dev)
 	free(softc->dev_cfg, M_DEVBUF);
 	softc->dev_cfg = NULL;
 	if (--ivhd_attached == 0) {
+		free(ivmd_list, M_DEVBUF);
+		ivmd_list = NULL;
+		ivmd_count = 0;
 		free(ivhd_hdrs, M_DEVBUF);
 		ivhd_hdrs = NULL;
 		free(ivhd_devs, M_DEVBUF);

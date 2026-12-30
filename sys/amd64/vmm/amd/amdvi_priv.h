@@ -357,6 +357,17 @@ struct ivhd_dev_cfg {
 	int	 ats_qlen;		/* ATS invalidation queue depth. */
 };
 
+/* ACPI IVMD */
+struct ivmd_dev_cfg {
+	uint16_t pci_seg;
+	uint8_t	 type;			/* ACPI_IVRS_TYPE_MEMORY1/2/3 */
+	uint8_t	 flags;			/* ACPI_IVMD_* */
+	uint16_t start_id;
+	uint16_t end_id;
+	uint64_t addr;
+	uint64_t len;
+};
+
 struct amdvi_domain {
 	uint64_t *ptp;			/* Highest level page table */
 	int	ptp_level;		/* Level of page tables */
