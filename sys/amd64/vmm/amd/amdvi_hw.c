@@ -1245,6 +1245,58 @@ amdvi_find_iommu(uint16_t devid)
 	return (NULL);
 }
 
+static void
+amdvi_lookup_dev_cfg(struct amdvi_softc *softc, uint16_t devid, uint8_t *datap,
+    bool *has_aliasp, uint16_t *alias_idp)
+{
+	struct ivhd_dev_cfg *cfg;
+	uint16_t alias_id = 0;
+	uint8_t data = 0;
+	bool has_alias = false, exact_alias = false;
+	int i;
+
+	cfg = softc->dev_cfg;
+	for (i = 0; i < softc->dev_cfg_cnt; i++, cfg++) {
+		if (devid < cfg->start_id || devid > cfg->end_id)
+			continue;
+		data |= cfg->data;
+		if (cfg->has_alias) {
+			if (cfg->start_id == cfg->end_id) {
+				has_alias = true;
+				exact_alias = true;
+				alias_id = cfg->alias_id;
+			} else if (!exact_alias) {
+				has_alias = true;
+				alias_id = cfg->alias_id;
+			}
+		}
+	}
+	*datap = data;
+	*has_aliasp = has_alias;
+	*alias_idp = alias_id;
+}
+
+static void
+amdvi_write_one_dte(uint16_t devid, const struct amdvi_dte *src)
+{
+	struct amdvi_dte *dst;
+	struct amdvi_dte tmp;
+
+	dst = &amdvi_dte[devid];
+	dst->dt_valid = 0;
+	atomic_thread_fence_rel();
+
+	tmp = *src;
+	tmp.dt_valid = 0;
+	*dst = tmp;
+	atomic_thread_fence_rel();
+
+	if (src->dt_valid) {
+		dst->dt_valid = 1;
+		atomic_thread_fence_rel();
+	}
+}
+
 /*
  * Set-up device table entry.
  * IOMMU spec Rev 2.0, section 3.2.2.2, some of the fields must
@@ -1254,49 +1306,74 @@ static void
 amdvi_set_dte(struct amdvi_domain *domain, struct amdvi_softc *softc,
     uint16_t devid, bool enable)
 {
-	struct amdvi_dte* temp;
+	struct amdvi_dte dte;
+	uint16_t alias_id = 0;
+	uint8_t cfg_data = 0;
+	bool has_alias = false;
 
 	KASSERT(domain, ("domain is NULL for pci_rid:0x%x\n", devid));
 	KASSERT(softc, ("softc is NULL for pci_rid:0x%x\n", devid));
 
-	temp = &amdvi_dte[devid];
+	bzero(&dte, sizeof(dte));
+	amdvi_lookup_dev_cfg(softc, devid, &cfg_data, &has_alias, &alias_id);
+
+	/* Apply BIOS interrupt & system-management pass-through hints. */
+	dte.init_pass = (cfg_data & ACPI_IVHD_INIT_PASS) != 0;
+	dte.extintr_pass = (cfg_data & ACPI_IVHD_EINT_PASS) != 0;
+	dte.nmi_pass = (cfg_data & ACPI_IVHD_NMI_PASS) != 0;
+	dte.sysmgmt = (cfg_data & ACPI_IVHD_SYSTEM_MGMT) >> 4;
+	dte.lint0_pass = (cfg_data & ACPI_IVHD_LINT0_PASS) != 0;
+	dte.lint1_pass = (cfg_data & ACPI_IVHD_LINT1_PASS) != 0;
 
 #ifdef AMDVI_ATS_ENABLE
 	/* If IOMMU and device support IOTLB, enable it. */
-	if (amdvi_dev_support_iotlb(softc, devid) && softc->iotlb)
-		temp->iotlb_enable = 1;
+	if (enable && amdvi_dev_support_iotlb(softc, devid) && softc->iotlb)
+		dte.iotlb_enable = 1;
 #endif
 
 	/* Avoid duplicate I/O faults. */
-	temp->sup_second_io_fault = 1;
-	temp->sup_all_io_fault = amdvi_disable_io_fault;
+	dte.sup_second_io_fault = 1;
+	dte.sup_all_io_fault = amdvi_disable_io_fault;
 
-	temp->dt_valid = 1;
-	temp->domain_id = domain->id;
+	dte.dt_valid = 1;
+	dte.domain_id = domain->id;
+	/*
+	 * Keep TV=1 in both enabled and disabled states:
+	 * - enable && domain->ptp != NULL: host page tables active (Mode=4).
+	 * - enable && domain->ptp == NULL: 1:1 pass-through (Mode=0, IR=IW=1).
+	 * - !enable: all DMA blocked (Mode=0, IR=IW=0).
+	 */
+	dte.pt_valid = 1;
 
 	if (enable) {
-		if (domain->ptp) {
-			temp->pt_base = vtophys(domain->ptp) >> 12;
-			temp->pt_level = amdvi_ptp_level;
+		if (domain->ptp != NULL) {
+			dte.pt_base = vtophys(domain->ptp) >> 12;
+			dte.pt_level = domain->ptp_level;
 		}
-		/*
-		 * XXX: Page table valid[TV] bit must be set even if host domain
-		 * page tables are not enabled.
-		 */
-		temp->pt_valid = 1;
-		temp->read_allow = 1;
-		temp->write_allow = 1;
+		dte.read_allow = 1;
+		dte.write_allow = 1;
 	}
+
+	amdvi_write_one_dte(devid, &dte);
+	if (has_alias && alias_id != devid)
+		amdvi_write_one_dte(alias_id, &dte);
 }
 
 static void
 amdvi_inv_device(struct amdvi_softc *softc, uint16_t devid)
 {
+	uint16_t alias_id = 0;
+	uint8_t cfg_data = 0;
+	bool has_alias = false;
+
 	KASSERT(softc, ("softc is NULL"));
 	if ((softc->ctrl->control & AMDVI_CTRL_EN) == 0)
 		return;
 
+	amdvi_lookup_dev_cfg(softc, devid, &cfg_data, &has_alias, &alias_id);
 	amdvi_cmd_inv_dte(softc, devid);
+	if (has_alias && alias_id != devid)
+		amdvi_cmd_inv_dte(softc, alias_id);
 #ifdef AMDVI_ATS_ENABLE
 	if (amdvi_dev_support_iotlb(softc, devid))
 		amdvi_cmd_inv_iotlb(softc, devid);
@@ -1347,16 +1424,35 @@ static void
 amdvi_enable(void)
 {
 	struct amdvi_ctrl *ctrl;
-	struct amdvi_domain *dom;
+	struct amdvi_domain *host_dom, *dom;
 	struct amdvi_softc *softc;
+	struct ivhd_dev_cfg *cfg;
 	uint64_t val;
-	int i;
+	int i, j;
 
+	host_dom = iommu_host_domain();
 	for (i = 0; i < ivhd_count; i++) {
 		softc = device_get_softc(ivhd_devs[i]);
 		KASSERT(softc, ("softc is NULL\n"));
 		ctrl = softc->ctrl;
 		KASSERT(ctrl, ("ctrl is NULL\n"));
+
+		/*
+		 * Ensure non-PCI initiators listed in IVHD (IOAPIC, HPET,
+		 * ACPI HID FCH devices) have valid DTEs in the host domain
+		 * with their BIOS interrupt pass-through flags.
+		 */
+		if (host_dom != NULL) {
+			cfg = softc->dev_cfg;
+			for (j = 0; j < softc->dev_cfg_cnt; j++, cfg++) {
+				if (cfg->is_special &&
+				    cfg->start_id < PCI_NUM_DEV_MAX &&
+				    amdvi_dte[cfg->start_id].dt_valid == 0) {
+					amdvi_set_dte(host_dom, softc,
+					    cfg->start_id, true);
+				}
+			}
+		}
 
 		val = ctrl->control;
 		val &= ~(AMDVI_CTRL_DEVTABSEG_MASK | AMDVI_CTRL_INV_MASK |
