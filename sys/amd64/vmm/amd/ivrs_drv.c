@@ -185,7 +185,8 @@ ivhd_find_by_index(int idx)
 
 static void
 ivhd_dev_add_entry(struct amdvi_softc *softc, uint32_t start_id,
-    uint32_t end_id, uint8_t cfg, bool ats)
+    uint32_t end_id, uint8_t cfg, bool ats, bool ats_disabled,
+    bool has_alias, uint16_t alias_id, bool is_special)
 {
 	struct ivhd_dev_cfg *dev_cfg;
 
@@ -193,19 +194,24 @@ ivhd_dev_add_entry(struct amdvi_softc *softc, uint32_t start_id,
 	    ("Impossible case: number of dev_cfg exceeding capacity"));
 	if (softc->dev_cfg_cap == softc->dev_cfg_cnt) {
 		if (softc->dev_cfg_cap == 0)
-			softc->dev_cfg_cap = 1;
+			softc->dev_cfg_cap = 4;
 		else
-			softc->dev_cfg_cap <<= 2;
+			softc->dev_cfg_cap *= 2;
 		softc->dev_cfg = realloc(softc->dev_cfg,
 		    sizeof(*softc->dev_cfg) * softc->dev_cfg_cap, M_DEVBUF,
 		    M_WAITOK);
 	}
 
 	dev_cfg = &softc->dev_cfg[softc->dev_cfg_cnt++];
+	bzero(dev_cfg, sizeof(*dev_cfg));
 	dev_cfg->start_id = start_id;
 	dev_cfg->end_id = end_id;
 	dev_cfg->data = cfg;
 	dev_cfg->enable_ats = ats;
+	dev_cfg->ats_disabled = ats_disabled;
+	dev_cfg->has_alias = has_alias;
+	dev_cfg->alias_id = alias_id;
+	dev_cfg->is_special = is_special;
 }
 
 /*
@@ -215,32 +221,83 @@ static int
 ivhd_dev_parse(ACPI_IVRS_HARDWARE1 *ivhd, struct amdvi_softc *softc)
 {
 	ACPI_IVRS_DE_HEADER *de;
+	ACPI_IVRS_DEVICE8A *d8a;
+	ACPI_IVRS_DEVICE8B *d8b;
+	ACPI_IVRS_DEVICE8C *d8c;
+	ACPI_IVRS_DEVICE_HID *dh;
 	uint8_t *p, *end;
+	size_t hdr_sz, len, remaining;
 	int range_start_id = -1, range_end_id = -1, i;
-	uint32_t *extended;
+	uint16_t range_alias_id = 0;
 	uint8_t all_data = 0, range_data = 0;
-	bool range_enable_ats = false, enable_ats;
+	bool range_enable_ats = false, range_ats_disabled = false;
+	bool range_has_alias = false, ats_disabled;
 
 	switch (ivhd->Header.Type) {
-		case IVRS_TYPE_HARDWARE_LEGACY:
-			p = (uint8_t *)ivhd + sizeof(ACPI_IVRS_HARDWARE1);
-			break;
+	case IVRS_TYPE_HARDWARE_LEGACY:
+		hdr_sz = sizeof(ACPI_IVRS_HARDWARE1);
+		break;
 
-		case IVRS_TYPE_HARDWARE_EFR:
-		case IVRS_TYPE_HARDWARE_MIXED:
-			p = (uint8_t *)ivhd + sizeof(ACPI_IVRS_HARDWARE2);
-			break;
+	case IVRS_TYPE_HARDWARE_EFR:
+	case IVRS_TYPE_HARDWARE_MIXED:
+		hdr_sz = sizeof(ACPI_IVRS_HARDWARE2);
+		break;
 
-		default:
-			device_printf(softc->dev,
-				"unknown type: 0x%x\n", ivhd->Header.Type);
-			return (-1);
+	default:
+		device_printf(softc->dev,
+		    "unknown type: 0x%x\n", ivhd->Header.Type);
+		return (-1);
 	}
 
+	if (ivhd->Header.Length < hdr_sz) {
+		device_printf(softc->dev, "truncated IVHD header\n");
+		return (EINVAL);
+	}
+	p = (uint8_t *)ivhd + hdr_sz;
 	end = (uint8_t *)ivhd + ivhd->Header.Length;
 
 	while (p < end) {
+		remaining = end - p;
+		if (remaining < sizeof(ACPI_IVRS_DE_HEADER)) {
+			device_printf(softc->dev,
+			    "truncated IVHD device entry header\n");
+			return (EINVAL);
+		}
 		de = (ACPI_IVRS_DE_HEADER *)p;
+
+		if (de->Type == ACPI_IVRS_TYPE_HID) {
+			if (remaining < sizeof(*dh)) {
+				device_printf(softc->dev,
+				    "truncated IVHD HID entry\n");
+				return (EINVAL);
+			}
+			dh = (ACPI_IVRS_DEVICE_HID *)p;
+			if (dh->UidLength > remaining - sizeof(*dh)) {
+				device_printf(softc->dev,
+				    "truncated IVHD HID UID\n");
+				return (EINVAL);
+			}
+			ivhd_dev_add_entry(softc, dh->Header.Id, dh->Header.Id,
+			    dh->Header.DataSetting | all_data, false, false,
+			    false, 0, true);
+			p += sizeof(*dh) + dh->UidLength;
+			continue;
+		} else if (de->Type < 0x40) {
+			len = sizeof(ACPI_IVRS_DEVICE4);
+		} else if (de->Type < 0x80) {
+			len = sizeof(ACPI_IVRS_DEVICE8A);
+			if (remaining < len) {
+				device_printf(softc->dev,
+				    "truncated 8-byte IVHD device entry\n");
+				return (EINVAL);
+			}
+		} else {
+			device_printf(softc->dev,
+			    "Variable size IVHD type 0x%x not supported\n",
+			    de->Type);
+			break;
+		}
+
 		switch (de->Type) {
 		case ACPI_IVRS_TYPE_ALL:
 			all_data = de->DataSetting;
@@ -249,17 +306,25 @@ ivhd_dev_parse(ACPI_IVRS_HARDWARE1 *ivhd, struct amdvi_softc *softc)
 			break;
 
 		case ACPI_IVRS_TYPE_SELECT:
-		case ACPI_IVRS_TYPE_ALIAS_SELECT:
-		case ACPI_IVRS_TYPE_EXT_SELECT:
-			enable_ats = false;
-			if (de->Type == ACPI_IVRS_TYPE_EXT_SELECT) {
-				extended = (uint32_t *)(de + 1);
-				enable_ats =
-				    (*extended & IVHD_DEV_EXT_ATS_DISABLE) ?
-					false : true;
-			}
 			ivhd_dev_add_entry(softc, de->Id, de->Id,
-			    de->DataSetting | all_data, enable_ats);
+			    de->DataSetting | all_data, false, false,
+			    false, 0, false);
+			break;
+
+		case ACPI_IVRS_TYPE_ALIAS_SELECT:
+			d8a = (ACPI_IVRS_DEVICE8A *)p;
+			ivhd_dev_add_entry(softc, de->Id, de->Id,
+			    de->DataSetting | all_data, false, false,
+			    true, d8a->UsedId, false);
+			break;
+
+		case ACPI_IVRS_TYPE_EXT_SELECT:
+			d8b = (ACPI_IVRS_DEVICE8B *)p;
+			ats_disabled = (d8b->ExtendedData &
+			    ACPI_IVHD_ATS_DISABLED) != 0;
+			ivhd_dev_add_entry(softc, de->Id, de->Id,
+			    de->DataSetting | all_data, !ats_disabled,
+			    ats_disabled, false, 0, false);
 			break;
 
 		case ACPI_IVRS_TYPE_START:
@@ -272,11 +337,19 @@ ivhd_dev_parse(ACPI_IVRS_HARDWARE1 *ivhd, struct amdvi_softc *softc)
 			}
 			range_start_id = de->Id;
 			range_data = de->DataSetting;
-			if (de->Type == ACPI_IVRS_TYPE_EXT_START) {
-				extended = (uint32_t *)(de + 1);
-				range_enable_ats =
-				    (*extended & IVHD_DEV_EXT_ATS_DISABLE) ?
-					false : true;
+			range_enable_ats = false;
+			range_ats_disabled = false;
+			range_has_alias = false;
+			range_alias_id = 0;
+			if (de->Type == ACPI_IVRS_TYPE_ALIAS_START) {
+				d8a = (ACPI_IVRS_DEVICE8A *)p;
+				range_has_alias = true;
+				range_alias_id = d8a->UsedId;
+			} else if (de->Type == ACPI_IVRS_TYPE_EXT_START) {
+				d8b = (ACPI_IVRS_DEVICE8B *)p;
+				range_ats_disabled = (d8b->ExtendedData &
+				    ACPI_IVHD_ATS_DISABLED) != 0;
+				range_enable_ats = !range_ats_disabled;
 			}
 			break;
 
@@ -293,34 +366,36 @@ ivhd_dev_parse(ACPI_IVRS_HARDWARE1 *ivhd, struct amdvi_softc *softc)
 				return (EINVAL);
 			}
 			ivhd_dev_add_entry(softc, range_start_id, range_end_id,
-			    range_data | all_data, range_enable_ats);
+			    range_data | all_data, range_enable_ats,
+			    range_ats_disabled, range_has_alias,
+			    range_alias_id, false);
 			range_start_id = range_end_id = -1;
 			range_data = 0;
-			all_data = 0;
+			range_enable_ats = false;
+			range_ats_disabled = false;
+			range_has_alias = false;
+			range_alias_id = 0;
 			break;
 
 		case ACPI_IVRS_TYPE_PAD4:
+		case ACPI_IVRS_TYPE_PAD8:
 			break;
 
 		case ACPI_IVRS_TYPE_SPECIAL:
 			/* HPET or IOAPIC */
+			d8c = (ACPI_IVRS_DEVICE8C *)p;
+			ivhd_dev_add_entry(softc, d8c->UsedId, d8c->UsedId,
+			    d8c->Header.DataSetting | all_data, false, false,
+			    false, 0, true);
 			break;
+
 		default:
-			if ((de->Type < 5) ||
-			    (de->Type >= ACPI_IVRS_TYPE_PAD8))
-				device_printf(softc->dev,
-				    "Unknown dev entry:0x%x\n", de->Type);
+			device_printf(softc->dev,
+			    "Unknown dev entry:0x%x\n", de->Type);
+			break;
 		}
 
-		if (de->Type < 0x40)
-			p += sizeof(ACPI_IVRS_DEVICE4);
-		else if (de->Type < 0x80)
-			p += sizeof(ACPI_IVRS_DEVICE8A);
-		else {
-			printf("Variable size IVHD type 0x%x not supported\n",
-			    de->Type);
-			break;
-		}
+		p += len;
 	}
 
 	return (0);
