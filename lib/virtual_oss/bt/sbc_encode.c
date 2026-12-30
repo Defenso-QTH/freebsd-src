@@ -400,7 +400,7 @@ sbc_encode(struct bt_config *cfg)
 				    (delta[chan][sb] + sbc->samples[block][chan][sb]));
 				audioout /= (1LL << 32);
 
-				audioout = roundf(audioout);
+				audioout = floorf(audioout);
 
 				/* range check */
 				if (audioout > mask[chan][sb])
