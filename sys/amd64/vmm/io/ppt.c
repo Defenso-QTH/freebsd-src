@@ -42,6 +42,9 @@
 #include <dev/pci/pcivar.h>
 #include <dev/pci/pcireg.h>
 
+#include <x86/apicvar.h>
+
+#include <machine/intr_machdep.h>
 #include <machine/resource.h>
 #include <machine/vmm.h>
 #include <machine/vmm_dev.h>
@@ -97,6 +100,7 @@ struct pptdev {
 		int	num_msgs;		/* guest state */
 
 		int	startrid;		/* host state */
+		bool	remapped;		/* IOMMU IntTab active */
 		struct resource *res[MAX_MSIMSGS];
 		void	*cookie[MAX_MSIMSGS];
 		struct pptintr_arg arg[MAX_MSIMSGS];
@@ -300,8 +304,11 @@ ppt_teardown_msi(struct pptdev *ppt)
 	void *cookie;
 	struct resource *res;
 
-	if (ppt->msi.num_msgs == 0)
+	if (ppt->msi.num_msgs == 0) {
+		KASSERT(!ppt->msi.remapped,
+		    ("ppt %p has remapped MSI with 0 messages", ppt));
 		return;
+	}
 
 	for (i = 0; i < ppt->msi.num_msgs; i++) {
 		rid = ppt->msi.startrid + i;
@@ -316,6 +323,12 @@ ppt_teardown_msi(struct pptdev *ppt)
 
 		ppt->msi.res[i] = NULL;
 		ppt->msi.cookie[i] = NULL;
+	}
+
+	if (ppt->msi.remapped) {
+		iommu_unmap_msi(ppt->vm != NULL ? vm_iommu_domain(ppt->vm) :
+		    NULL, ppt->dev, pci_get_rid(ppt->dev));
+		ppt->msi.remapped = false;
 	}
 
 	if (ppt->msi.startrid == 1)
@@ -738,6 +751,105 @@ pptintr(void *arg)
 		return (FILTER_HANDLED);
 }
 
+static bool
+ppt_decode_host_msi(uint64_t host_addr, uint16_t host_data, int numvec,
+    uint32_t *apic_idp, uint8_t *vecp)
+{
+	uint32_t apic_id;
+	uint8_t vec;
+
+	/*
+	 * Require a standard x86 physical-mode MSI address (0xfee00000 range,
+	 * RH=0, DM=Physical, bit 4 clear so not VT-d remappable format) and
+	 * Fixed edge-triggered data.
+	 */
+	if ((host_addr & 0xfffffffffff0001fULL) != MSI_INTEL_ADDR_BASE)
+		return (false);
+	if ((host_data & 0xff00U) != 0)
+		return (false);
+
+	apic_id = (host_addr >> 12) & 0xffU;
+	if (apic_ext_dest_id == 1)
+		apic_id |= ((host_addr >> 5) & 0x7fU) << 8;
+	else if ((host_addr & 0xfe0ULL) != 0)
+		return (false);
+
+	vec = host_data & 0xffU;
+	if ((u_int)vec + (u_int)numvec > 256)
+		return (false);
+
+	*apic_idp = apic_id;
+	*vecp = vec;
+	return (true);
+}
+
+/*
+ * Program per-device IOMMU interrupt remapping (when supported, e.g. AMD-Vi)
+ * so that compatibility-format MSI writes using the guest's MSI vector range
+ * are translated directly to the host's allocated (APIC ID, vector) range.
+ *
+ * Devices such as Qualcomm ath11k/ath12k bypass the PCI MSI capability for
+ * data-path and copy-engine SRNG interrupts and emit raw MSI DMA writes using
+ * the virtualized guest MSI address and data read from config space.  Because
+ * enabling the device's IntTab intercepts both PCI MSI capability writes and
+ * raw DMA MSI writes through the same table, we also reprogram the physical
+ * PCI MSI capability to emit the guest's IntTab indices so both paths share
+ * one collision-free set of IRTEs.
+ *
+ * Note: migrating a remapped passthrough MSI IRQ to another host CPU via
+ * cpuset(1) would rewrite the physical MSI capability behind our back; host
+ * MSI IRQs are otherwise static after allocation.
+ */
+static void
+ppt_setup_msi_remap(struct pptdev *ppt, uint64_t addr, uint64_t msg,
+    int numvec)
+{
+	struct pci_devinfo *dinfo;
+	uint32_t host_apic_id;
+	uint16_t guest_idx;
+	uint8_t host_vec;
+	int error;
+
+	if (!iommu_has_msi_remap())
+		return;
+
+	dinfo = device_get_ivars(ppt->dev);
+	if (dinfo == NULL)
+		return;
+
+	/* Require a valid x86 guest MSI address and Fixed/LowPri data. */
+	if ((addr & 0xfffffffffff00000ULL) != MSI_INTEL_ADDR_BASE)
+		return;
+	if (numvec <= 0 || !powerof2(numvec))
+		return;
+	guest_idx = msg & 0x7ffU;
+	if ((guest_idx & 0x700U) > 0x100U)
+		return;
+	if (((guest_idx & 0xffU) + (u_int)numvec) > 256)
+		return;
+	if ((guest_idx & ((u_int)numvec - 1)) != 0)
+		return;
+
+	if (!ppt_decode_host_msi(dinfo->cfg.msi.msi_addr,
+	    dinfo->cfg.msi.msi_data, numvec, &host_apic_id, &host_vec))
+		return;
+
+	pci_disable_msi(ppt->dev);
+	error = iommu_map_msi(vm_iommu_domain(ppt->vm), ppt->dev,
+	    pci_get_rid(ppt->dev), guest_idx, host_apic_id, host_vec, numvec);
+	if (error == 0) {
+		pci_enable_msi(ppt->dev, MSI_INTEL_ADDR_BASE, guest_idx);
+		ppt->msi.remapped = true;
+	} else {
+		pci_enable_msi(ppt->dev, dinfo->cfg.msi.msi_addr,
+		    dinfo->cfg.msi.msi_data);
+		if (error != EOPNOTSUPP && bootverbose)
+			device_printf(ppt->dev,
+			    "IOMMU MSI remapping unavailable (error %d)\n",
+			    error);
+	}
+}
+
 int
 ppt_setup_msi(struct vm *vm, int bus, int slot, int func,
 	      uint64_t addr, uint64_t msg, int numvec)
@@ -832,6 +944,8 @@ ppt_setup_msi(struct vm *vm, int bus, int slot, int func,
 	if (i < numvec) {
 		ppt_teardown_msi(ppt);
 		error = ENXIO;
+	} else if (startrid == 1) {
+		ppt_setup_msi_remap(ppt, addr, msg, numvec);
 	}
 
 out:
