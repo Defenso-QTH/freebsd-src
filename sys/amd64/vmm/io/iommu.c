@@ -141,6 +141,26 @@ IOMMU_INVALIDATE_TLB(void *domain)
 	return (0);
 }
 
+static __inline int
+IOMMU_MAP_MSI(void *domain, device_t dev, uint16_t rid, uint16_t guest_idx,
+    uint32_t host_apic_id, uint8_t host_vec, int numvec)
+{
+
+	if (ops != NULL && iommu_avail && ops->map_msi != NULL)
+		return ((*ops->map_msi)(domain, dev, rid, guest_idx,
+		    host_apic_id, host_vec, numvec));
+	return (EOPNOTSUPP);
+}
+
+static __inline int
+IOMMU_UNMAP_MSI(void *domain, device_t dev, uint16_t rid)
+{
+
+	if (ops != NULL && iommu_avail && ops->unmap_msi != NULL)
+		return ((*ops->unmap_msi)(domain, dev, rid));
+	return (0);
+}
+
 static __inline void
 IOMMU_ENABLE(void)
 {
@@ -368,4 +388,27 @@ iommu_invalidate_tlb(void *domain)
 {
 
 	return (IOMMU_INVALIDATE_TLB(domain));
+}
+
+bool
+iommu_has_msi_remap(void)
+{
+
+	return (ops != NULL && iommu_avail && ops->map_msi != NULL);
+}
+
+int
+iommu_map_msi(void *dom, device_t dev, uint16_t rid, uint16_t guest_idx,
+    uint32_t host_apic_id, uint8_t host_vec, int numvec)
+{
+
+	return (IOMMU_MAP_MSI(dom, dev, rid, guest_idx, host_apic_id,
+	    host_vec, numvec));
+}
+
+int
+iommu_unmap_msi(void *dom, device_t dev, uint16_t rid)
+{
+
+	return (IOMMU_UNMAP_MSI(dom, dev, rid));
 }

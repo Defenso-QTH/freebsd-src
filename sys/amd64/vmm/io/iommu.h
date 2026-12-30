@@ -42,6 +42,9 @@ typedef int (*iommu_remove_mapping_t)(void *domain, vm_paddr_t gpa,
 typedef int (*iommu_add_device_t)(void *domain, device_t dev, uint16_t rid);
 typedef int (*iommu_remove_device_t)(void *dom, device_t dev, uint16_t rid);
 typedef int (*iommu_invalidate_tlb_t)(void *dom);
+typedef int (*iommu_map_msi_t)(void *dom, device_t dev, uint16_t rid,
+    uint16_t guest_idx, uint32_t host_apic_id, uint8_t host_vec, int numvec);
+typedef int (*iommu_unmap_msi_t)(void *dom, device_t dev, uint16_t rid);
 
 struct iommu_ops {
 	iommu_init_func_t	init;		/* module wide */
@@ -56,6 +59,8 @@ struct iommu_ops {
 	iommu_add_device_t	add_device;
 	iommu_remove_device_t	remove_device;
 	iommu_invalidate_tlb_t	invalidate_tlb;
+	iommu_map_msi_t		map_msi;	/* optional interrupt remap */
+	iommu_unmap_msi_t	unmap_msi;
 };
 
 extern const struct iommu_ops iommu_ops_intel;
@@ -72,4 +77,9 @@ int	iommu_remove_mapping(void *dom, vm_paddr_t gpa, size_t len);
 int	iommu_add_device(void *dom, device_t dev, uint16_t rid);
 int	iommu_remove_device(void *dom, device_t dev, uint16_t rid);
 int	iommu_invalidate_tlb(void *domain);
+bool	iommu_has_msi_remap(void);
+int	iommu_map_msi(void *dom, device_t dev, uint16_t rid,
+	    uint16_t guest_idx, uint32_t host_apic_id, uint8_t host_vec,
+	    int numvec);
+int	iommu_unmap_msi(void *dom, device_t dev, uint16_t rid);
 #endif
