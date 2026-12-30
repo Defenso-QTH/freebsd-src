@@ -111,12 +111,16 @@ SYSCTL_UINT(_hw_vmm_amdvi, OID_AUTO, domain_id, CTLFLAG_RD,
     &amdvi_dom_id, 0, NULL);
 /*
  * Device table entry.
- * Bus(256) x Dev(32) x Fun(8) x DTE(256 bits or 32 bytes).
- *	= 256 * 2 * PAGE_SIZE.
+ * Bus(256) x Dev(32) x Fun(8) x DTE(256 bits or 32 bytes)
+ *	= 256 * 2 * PAGE_SIZE (2 MiB physically contiguous).
+ * Allocated via contigmalloc(9) so runtime kldload of vmm.ko never
+ * backs the 2 MiB table with non-contiguous module .bss pages.
  */
-static struct amdvi_dte amdvi_dte[PCI_NUM_DEV_MAX] __aligned(PAGE_SIZE);
 CTASSERT(PCI_NUM_DEV_MAX == 0x10000);
-CTASSERT(sizeof(amdvi_dte) == 0x200000);
+#define	AMDVI_DTE_TABLE_SIZE	(sizeof(struct amdvi_dte) * PCI_NUM_DEV_MAX)
+CTASSERT(AMDVI_DTE_TABLE_SIZE == 0x200000);
+static struct amdvi_dte *amdvi_dte;
+static int amdvi_dte_refs;
 
 static SLIST_HEAD (, amdvi_domain) dom_head;
 
@@ -234,14 +238,13 @@ amdvi_init_cmd(struct amdvi_softc *softc)
 {
 	struct amdvi_ctrl *ctrl = softc->ctrl;
 
-	ctrl->cmd.len = 8;	/* Use 256 command buffer entries. */
+	ctrl->cmd.len = 9;	/* Use 512 command buffer entries (8 KiB). */
 	softc->cmd_max = 1 << ctrl->cmd.len;
 
-	softc->cmd = malloc(sizeof(struct amdvi_cmd) *
-	    softc->cmd_max, M_AMDVI, M_WAITOK | M_ZERO);
-
-	if ((uintptr_t)softc->cmd & PAGE_MASK)
-		panic("AMDVi: Command buffer not aligned on page boundary.");
+	softc->cmd = contigmalloc(sizeof(struct amdvi_cmd) * softc->cmd_max,
+	    M_AMDVI, M_WAITOK | M_ZERO, 0, ~0UL, PAGE_SIZE, 0);
+	if (softc->cmd == NULL)
+		return (ENOMEM);
 
 	ctrl->cmd.base = vtophys(softc->cmd) / PAGE_SIZE;
 	/*
@@ -517,12 +520,11 @@ amdvi_init_event(struct amdvi_softc *softc)
 	ctrl = softc->ctrl;
 	ctrl->event.len = 8;
 	softc->event_max = 1 << ctrl->event.len;
-	softc->event = malloc(sizeof(struct amdvi_event) *
-	    softc->event_max, M_AMDVI, M_WAITOK | M_ZERO);
-	if ((uintptr_t)softc->event & PAGE_MASK) {
-		device_printf(softc->dev, "Event buffer not aligned on page.");
-		return (false);
-	}
+	softc->event = contigmalloc(sizeof(struct amdvi_event) *
+	    softc->event_max, M_AMDVI, M_WAITOK | M_ZERO, 0, ~0UL,
+	    PAGE_SIZE, 0);
+	if (softc->event == NULL)
+		return (ENOMEM);
 	ctrl->event.base = vtophys(softc->event) / PAGE_SIZE;
 
 	/* Reset the pointers. */
@@ -700,6 +702,14 @@ static int
 amdvi_init_dte(struct amdvi_softc *softc)
 {
 	struct amdvi_ctrl *ctrl;
+
+	if (amdvi_dte == NULL) {
+		amdvi_dte = contigmalloc(AMDVI_DTE_TABLE_SIZE, M_AMDVI,
+		    M_WAITOK | M_ZERO, 0, ~0UL, PAGE_SIZE, 0);
+		if (amdvi_dte == NULL)
+			return (ENOMEM);
+	}
+	amdvi_dte_refs++;
 
 	ctrl = softc->ctrl;
 	ctrl->dte.base = vtophys(amdvi_dte) / PAGE_SIZE;
@@ -900,13 +910,27 @@ amdvi_setup_hw(struct amdvi_softc *softc)
 	}
 	if ((status = amdvi_init_event(softc)) != 0) {
 		device_printf(dev, "Couldn't configure event buffer.\n");
+		free(softc->cmd, M_AMDVI);
+		softc->cmd = NULL;
 		return (status);
 	}
 	if ((status = amdvi_init_dte(softc)) != 0) {
 		device_printf(dev, "Couldn't configure device table.\n");
+		free(softc->event, M_AMDVI);
+		softc->event = NULL;
+		free(softc->cmd, M_AMDVI);
+		softc->cmd = NULL;
 		return (status);
 	}
 	if ((status = amdvi_alloc_intr_resources(softc)) != 0) {
+		if (--amdvi_dte_refs == 0) {
+			free(amdvi_dte, M_AMDVI);
+			amdvi_dte = NULL;
+		}
+		free(softc->event, M_AMDVI);
+		softc->event = NULL;
+		free(softc->cmd, M_AMDVI);
+		softc->cmd = NULL;
 		return (status);
 	}
 	amdvi_add_sysctl(softc);
@@ -925,11 +949,20 @@ amdvi_teardown_hw(struct amdvi_softc *softc)
 	 */
 	amdvi_free_evt_intr_res(dev);
 
-	if (softc->cmd)
+	if (softc->cmd) {
 		free(softc->cmd, M_AMDVI);
+		softc->cmd = NULL;
+	}
 
-	if (softc->event)
+	if (softc->event) {
 		free(softc->event, M_AMDVI);
+		softc->event = NULL;
+	}
+
+	if (amdvi_dte_refs > 0 && --amdvi_dte_refs == 0) {
+		free(amdvi_dte, M_AMDVI);
+		amdvi_dte = NULL;
+	}
 
 	return (0);
 }
