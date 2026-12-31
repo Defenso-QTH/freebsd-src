@@ -296,6 +296,28 @@ sbc_store_bits_crc(struct sbc_encode *sbc, uint32_t numbits, uint32_t value)
 	sbc->bitoffset = off;
 }
 
+/*
+ * DEBUG: use the old rounding while /tmp/sbcold exists, to compare the two
+ * by ear during playback.
+ */
+static bool
+sbc_debug_old_rounding(void)
+{
+	static unsigned int frames;
+	static bool old;
+	bool now;
+
+	if (frames++ % 128 == 0) {
+		now = access("/tmp/sbcold", F_OK) == 0;
+		if (now != old) {
+			old = now;
+			fprintf(stderr, "SBC encoder: %s rounding\n",
+			    old ? "OLD" : "NEW");
+		}
+	}
+	return (old);
+}
+
 static int
 sbc_encode(struct bt_config *cfg)
 {
@@ -318,6 +340,7 @@ sbc_encode(struct bt_config *cfg)
 	int block;
 	int chan;
 	int sb;
+	const bool old_rounding = sbc_debug_old_rounding();
 
 	for (block = 0; block < sbc->blocks; block++) {
 
@@ -400,7 +423,10 @@ sbc_encode(struct bt_config *cfg)
 				    (delta[chan][sb] + sbc->samples[block][chan][sb]));
 				audioout /= (1LL << 32);
 
-				audioout = floorf(audioout);
+				if (old_rounding)
+					audioout = roundf(audioout);
+				else
+					audioout = floorf(audioout);
 
 				/* range check */
 				if (audioout > mask[chan][sb])
