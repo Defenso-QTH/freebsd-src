@@ -4123,94 +4123,96 @@ done:
 	return (error);
 }
 /*
- * Duplicate the specified descriptor to a free descriptor.
+ * Called from VOP_OPEN for /dev/fd/N: take a reference on the file at
+ * descriptor fd and store it in td_fdopen_file.  Always fail, as there is no
+ * vnode to open: ENODEV tells openatfp() to use the stored file instead.
  */
 int
-dupfdopen(struct thread *td, struct filedesc *fdp, int dfd, int mode,
-    int openerror, int *indxp)
+fdopen_hold(struct thread *td, int fd, bool reopen)
 {
-	struct filedescent *newfde, *oldfde;
-	struct file *fp;
-	u_long *ioctls;
-	int error, indx;
+	struct filedesc *fdp;
+	struct filedescent *fde;
+	struct fdopen_file *ff;
 
-	KASSERT(openerror == ENODEV || openerror == ENXIO,
-	    ("unexpected error %d in %s", openerror, __func__));
+	ff = td->td_fdopen_file;
+	if (ff == NULL)
+		return (ENODEV);
+	KASSERT(ff->ff_fp == NULL, ("%s: file already held", __func__));
 
-	/*
-	 * If the to-be-dup'd fd number is greater than the allowed number
-	 * of file descriptors, or the fd to be dup'd has already been
-	 * closed, then reject.
-	 */
-	FILEDESC_XLOCK(fdp);
-	if ((fp = fget_noref(fdp, dfd)) == NULL) {
-		FILEDESC_XUNLOCK(fdp);
+	fdp = td->td_proc->p_fd;
+	FILEDESC_SLOCK(fdp);
+	fde = fdeget_noref(fdp, fd);
+	if (fde == NULL || !fhold(fde->fde_file)) {
+		FILEDESC_SUNLOCK(fdp);
 		return (EBADF);
 	}
+	ff->ff_fp = fde->fde_file;
+	filecaps_copy(&fde->fde_caps, &ff->ff_caps, true);
+	ff->ff_flags = fde->fde_flags;
+	FILEDESC_SUNLOCK(fdp);
+	ff->ff_fd = fd;
+	ff->ff_reopen = reopen;
+	return (ENODEV);
+}
 
+/*
+ * Drop the file referenced by fdopen_hold(), if it was not consumed.
+ */
+void
+fdopen_release(struct fdopen_file *ff, struct thread *td)
+{
+
+	if (ff->ff_fp == NULL)
+		return;
+	filecaps_free(&ff->ff_caps);
+	fdrop(ff->ff_fp, td);
+	ff->ff_fp = NULL;
+}
+
+/*
+ * Finish an open of /dev/fd/N with the file referenced by fdopen_hold().
+ * Either re-open it into nfp, for the caller to install, or install it in a new
+ * descriptor, returned in indxp, with the rights and flags the old one had.
+ */
+int
+dupfdopen(struct thread *td, struct filedesc *fdp, struct fdopen_file *ff,
+    int mode, struct file *nfp, int *indxp)
+{
+	struct filedescent *newfde;
+	struct file *fp;
+	int error, indx;
+
+	fp = ff->ff_fp;
+	MPASS(fp != NULL);
+
+	/*
+	 * Check that the mode the file is being opened for is a
+	 * subset of the mode of the existing descriptor.
+	 */
+	if (((mode & (FREAD | FWRITE)) | fp->f_flag) != fp->f_flag)
+		return (EACCES);
+
+	if (ff->ff_reopen && fp->f_ops->fo_reopen != NULL)
+		return (fp->f_ops->fo_reopen(fp, mode, nfp, td));
+
+	FILEDESC_XLOCK(fdp);
 	error = fdalloc(td, 0, &indx);
 	if (error != 0) {
 		FILEDESC_XUNLOCK(fdp);
 		return (error);
 	}
-
-	/*
-	 * There are two cases of interest here.
-	 *
-	 * For ENODEV simply dup (dfd) to file descriptor (indx) and return.
-	 *
-	 * For ENXIO steal away the file structure from (dfd) and store it in
-	 * (indx).  (dfd) is effectively closed by this operation.
-	 */
-	switch (openerror) {
-	case ENODEV:
-		/*
-		 * Check that the mode the file is being opened for is a
-		 * subset of the mode of the existing descriptor.
-		 */
-		if (((mode & (FREAD|FWRITE)) | fp->f_flag) != fp->f_flag) {
-			fdunused(fdp, indx);
-			FILEDESC_XUNLOCK(fdp);
-			return (EACCES);
-		}
-		if (!fhold(fp)) {
-			fdunused(fdp, indx);
-			FILEDESC_XUNLOCK(fdp);
-			return (EBADF);
-		}
-		newfde = &fdp->fd_ofiles[indx];
-		oldfde = &fdp->fd_ofiles[dfd];
-		ioctls = filecaps_copy_prep(&oldfde->fde_caps);
+	newfde = &fdp->fd_ofiles[indx];
 #ifdef CAPABILITIES
-		seqc_write_begin(&newfde->fde_seqc);
+	seqc_write_begin(&newfde->fde_seqc);
 #endif
-		fde_copy(oldfde, newfde);
-		filecaps_copy_finish(&oldfde->fde_caps, &newfde->fde_caps,
-		    ioctls);
+	newfde->fde_file = fp;
+	newfde->fde_flags = ff->ff_flags;
+	filecaps_move(&ff->ff_caps, &newfde->fde_caps);
 #ifdef CAPABILITIES
-		seqc_write_end(&newfde->fde_seqc);
+	seqc_write_end(&newfde->fde_seqc);
 #endif
-		break;
-	case ENXIO:
-		/*
-		 * Steal away the file pointer from dfd and stuff it into indx.
-		 */
-		newfde = &fdp->fd_ofiles[indx];
-		oldfde = &fdp->fd_ofiles[dfd];
-#ifdef CAPABILITIES
-		seqc_write_begin(&oldfde->fde_seqc);
-		seqc_write_begin(&newfde->fde_seqc);
-#endif
-		fde_copy(oldfde, newfde);
-		oldfde->fde_file = NULL;
-		fdunused(fdp, dfd);
-#ifdef CAPABILITIES
-		seqc_write_end(&newfde->fde_seqc);
-		seqc_write_end(&oldfde->fde_seqc);
-#endif
-		break;
-	}
 	FILEDESC_XUNLOCK(fdp);
+	ff->ff_fp = NULL;
 	*indxp = indx;
 	return (0);
 }
@@ -5833,16 +5835,7 @@ static int
 fdopen(struct cdev *dev, int mode, int type, struct thread *td)
 {
 
-	/*
-	 * XXX Kludge: set curthread->td_dupfd to contain the value of the
-	 * the file descriptor being sought for duplication. The error
-	 * return ensures that the vnode for this device will be released
-	 * by vn_open. Open will detect this special error and take the
-	 * actions in dupfdopen below. Other callers of vn_open or VOP_OPEN
-	 * will simply report the error.
-	 */
-	td->td_dupfd = dev2unit(dev);
-	return (ENODEV);
+	return (fdopen_hold(td, dev2unit(dev), false));
 }
 
 static struct cdevsw fildesc_cdevsw = {

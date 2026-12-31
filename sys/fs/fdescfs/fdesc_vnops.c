@@ -438,20 +438,14 @@ static int
 fdesc_open(struct vop_open_args *ap)
 {
 	struct vnode *vp = ap->a_vp;
+	struct fdescnode *fdn;
 
-	if (VTOFDESC(vp)->fd_type == Froot)
+	fdn = VTOFDESC(vp);
+	if (fdn->fd_type == Froot)
 		return (0);
 
-	/*
-	 * XXX Kludge: set td->td_proc->p_dupfd to contain the value of the file
-	 * descriptor being sought for duplication. The error return ensures
-	 * that the vnode for this device will be released by vn_open. Open
-	 * will detect this special error and take the actions in dupfdopen.
-	 * Other callers of vn_open or VOP_OPEN will simply report the
-	 * error.
-	 */
-	ap->a_td->td_dupfd = VTOFDESC(vp)->fd_fd;	/* XXX */
-	return (ENODEV);
+	/* Reference the file for open(2), which duplicates it. */
+	return (fdopen_hold(ap->a_td, fdn->fd_fd, false));
 }
 
 static int

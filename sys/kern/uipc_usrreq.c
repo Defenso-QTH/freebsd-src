@@ -3079,31 +3079,34 @@ unp_socket_fd_peer(struct thread *td, int fd, struct socket **so2p)
  * Resolve a synthetic descriptor vnode -- as fdescfs fabricates for a /dev/fd/N
  * path -- to the peer socket named by the descriptor it stands for.
  *
- * Such a node has no object of its own; VOP_OPEN reports the underlying
- * descriptor in td_dupfd and fails with ENODEV, the same convention open(2)
- * follows via dupfdopen() for /dev/fd.  We honour it here and resolve that
- * descriptor as the peer, so a plain connect(2) to /dev/fd/N reaches the
+ * Such a node has no object of its own; VOP_OPEN references the underlying
+ * file through td_fdopen_file and fails with ENODEV, the same convention
+ * open(2) follows via dupfdopen() for /dev/fd.  We honour it here and resolve
+ * that descriptor as the peer, so a plain connect(2) to /dev/fd/N reaches the
  * socket.  Consumes the vnode reference.
  */
 static int
 unp_dupfd_peer(struct vnode *vp, struct thread *td, struct socket **so2p)
 {
-	int dupfd, error;
+	struct fdopen_file ff, *old_ff;
+	int error;
 
 	ASSERT_VOP_LOCKED(vp, __func__);
 
-	td->td_dupfd = -1;
+	bzero(&ff, sizeof(ff));
+	old_ff = td->td_fdopen_file;
+	td->td_fdopen_file = &ff;
 	error = VOP_OPEN(vp, FREAD, td->td_ucred, td, NULL);
-	dupfd = td->td_dupfd;
-	td->td_dupfd = 0;
-	if (error == ENODEV && dupfd >= 0) {
-		error = unp_socket_fd_peer(td, dupfd, so2p);
+	td->td_fdopen_file = old_ff;
+	if (error == ENODEV && ff.ff_fp != NULL) {
+		error = unp_socket_fd_peer(td, ff.ff_fd, so2p);
 	} else if (error == 0) {
 		/* Not the dupfd convention: an openable node is not a peer. */
 		(void)VOP_CLOSE(vp, FREAD, td->td_ucred, td);
 		error = ECONNREFUSED;
 	}
 	vput(vp);
+	fdopen_release(&ff, td);
 	return (error);
 }
 

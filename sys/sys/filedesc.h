@@ -234,6 +234,19 @@ enum {
 struct mount;
 struct thread;
 
+/*
+ * File named by an open of /dev/fd/N.  VOP_OPEN for such a node references
+ * the file with fdopen_hold() and fails with ENODEV; openatfp() then
+ * duplicates or re-opens that same file.
+ */
+struct fdopen_file {
+	struct file	*ff_fp;		/* referenced file */
+	struct filecaps	 ff_caps;	/* rights of the descriptor */
+	int		 ff_fd;		/* descriptor number */
+	uint8_t		 ff_flags;	/* UF_* flags of the descriptor */
+	bool		 ff_reopen;	/* re-open if the file type can */
+};
+
 static __inline void
 filecaps_init(struct filecaps *fcaps)
 {
@@ -252,8 +265,10 @@ void	filecaps_intersect(struct filecaps *src, struct filecaps *dst);
 int	closef(struct file *fp, struct thread *td);
 void	closef_nothread(struct file *fp);
 int	descrip_check_write_mp(struct filedesc *fdp, struct mount *mp);
-int	dupfdopen(struct thread *td, struct filedesc *fdp, int dfd, int mode,
-	    int openerror, int *indxp);
+int	dupfdopen(struct thread *td, struct filedesc *fdp,
+	    struct fdopen_file *ff, int mode, struct file *nfp, int *indxp);
+int	fdopen_hold(struct thread *td, int fd, bool reopen);
+void	fdopen_release(struct fdopen_file *ff, struct thread *td);
 int	falloc_caps(struct thread *td, struct file **resultfp, int *resultfd,
 	    int flags, struct filecaps *fcaps);
 void	falloc_abort(struct thread *td, struct file *fp);
