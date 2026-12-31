@@ -24,7 +24,7 @@
 .\" (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF
 .\" THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 .\"
-.Dd April 03, 2026
+.Dd January 2, 2027
 .Dt SPLASH 4
 .Os
 .Sh NAME
@@ -260,6 +260,10 @@ A splash screen to be displayed at shutdown time can be specified with:
 shutdown_splash="/boot/images/freebsd-logo-rev.png"
 boot_mute="YES"
 .Ed
+.Pp
+With
+.Xr vt 4 ,
+pressing Escape removes it and shows the console.
 .\".Sh DIAGNOSTICS
 .Sh SEE ALSO
 .Xr vidcontrol 1 ,
