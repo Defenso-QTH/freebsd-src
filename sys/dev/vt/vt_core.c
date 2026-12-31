@@ -86,6 +86,7 @@ static tc_cnungrab_t	vtterm_cnungrab;
 static tc_opened_t	vtterm_opened;
 static tc_ioctl_t	vtterm_ioctl;
 static tc_mmap_t	vtterm_mmap;
+static tc_inwait_t	vtterm_inwait;
 
 static const struct terminal_class vt_termclass = {
 	.tc_bell	= vtterm_bell,
@@ -107,6 +108,7 @@ static const struct terminal_class vt_termclass = {
 	.tc_opened	= vtterm_opened,
 	.tc_ioctl	= vtterm_ioctl,
 	.tc_mmap	= vtterm_mmap,
+	.tc_inwait	= vtterm_inwait,
 };
 
 /*
@@ -157,6 +159,14 @@ VT_SYSCTL_INT(splash_ncpu, 0, "Override number of logos displayed "
 VT_SYSCTL_INT(splash_cpu_style, 2, "Draw logo style "
     "(0 = Alternate beastie, 1 = Beastie, 2 = Orb)");
 VT_SYSCTL_INT(splash_cpu_duration, 10, "Hide logos after (seconds)");
+
+static int vt_splash_hold;
+static int sysctl_vt_splash_hold(SYSCTL_HANDLER_ARGS);
+SYSCTL_PROC(_kern_vt, OID_AUTO, splash_hold,
+    CTLTYPE_INT | CTLFLAG_RWTUN | CTLFLAG_MPSAFE, NULL, 0,
+    sysctl_vt_splash_hold, "I",
+    "Keep the boot splash screen until the console is needed "
+    "(set to 0 to remove it)");
 
 static unsigned int vt_unit = 0;
 static MALLOC_DEFINE(M_VT, "vt", "vt device");
@@ -341,6 +351,34 @@ vt_suspend_flush_timer(struct vt_device *vd)
 		return;
 
 	callout_stop(&vd->vd_timer);
+}
+
+static void
+vt_splash_remove(struct vt_device *vd)
+{
+
+	if ((vd->vd_flags & VDF_SPLASH) == 0)
+		return;
+
+	VT_LOCK(vd);
+	vd->vd_flags &= ~VDF_SPLASH;
+	vd->vd_flags |= VDF_INVALID;
+	VT_UNLOCK(vd);
+	vt_resume_flush_timer(vd->vd_curwindow, 0);
+}
+
+static int
+sysctl_vt_splash_hold(SYSCTL_HANDLER_ARGS)
+{
+	int error;
+
+	error = sysctl_handle_int(oidp, &vt_splash_hold, 0, req);
+	if (error != 0 || req->newptr == NULL || cold)
+		return (error);
+
+	if (vt_splash_hold == 0 && vty_enabled(VTY_VT))
+		vt_splash_remove(main_vd);
+	return (0);
 }
 
 static void
@@ -620,6 +658,7 @@ vt_window_switch(struct vt_window *vw)
 	vt_suspend_flush_timer(vd);
 
 	vd->vd_curwindow = vw;
+	vd->vd_flags &= ~VDF_SPLASH;
 	vd->vd_flags |= VDF_INVALID;
 	cv_broadcast(&vd->vd_winswitch);
 	VT_UNLOCK(vd);
@@ -909,6 +948,13 @@ vt_processkey(keyboard_t *kbd, struct vt_device *vd, int c)
 
 	if (vt_machine_kbdevent(vd, c))
 		return (0);
+
+	/* Escape removes the splash. */
+	if (c == 0x1b && vw->vw_kbdmode == K_XLATE &&
+	    (vd->vd_flags & VDF_SPLASH) != 0) {
+		vt_splash_remove(vd);
+		return (0);
+	}
 
 	if (vw->vw_flags & VWF_SCROLL) {
 		vt_scrollmode_kbdevent(vw, c, 0/* Not a console */);
@@ -2138,13 +2184,24 @@ vtterm_cnungrab(struct terminal *tm)
 }
 
 static void
+vtterm_inwait(struct terminal *tm)
+{
+	struct vt_window *vw = tm->tm_softc;
+	struct vt_device *vd = vw->vw_device;
+
+	if (vd->vd_curwindow == vw)
+		vt_splash_remove(vd);
+}
+
+static void
 vtterm_opened(struct terminal *tm, int opened)
 {
 	struct vt_window *vw = tm->tm_softc;
 	struct vt_device *vd = vw->vw_device;
 
 	VT_LOCK(vd);
-	vd->vd_flags &= ~VDF_SPLASH;
+	if (!vt_splash_hold)
+		vd->vd_flags &= ~VDF_SPLASH;
 	if (opened)
 		vw->vw_flags |= VWF_OPENED;
 	else {
