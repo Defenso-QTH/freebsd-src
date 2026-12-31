@@ -438,14 +438,21 @@ static int
 fdesc_open(struct vop_open_args *ap)
 {
 	struct vnode *vp = ap->a_vp;
+	struct fdescmount *fdm;
 	struct fdescnode *fdn;
+	bool reopen;
 
 	fdn = VTOFDESC(vp);
 	if (fdn->fd_type == Froot)
 		return (0);
 
-	/* Reference the file for open(2), which duplicates it. */
-	return (fdopen_hold(ap->a_td, fdn->fd_fd, false));
+	/*
+	 * Reference the file for open(2), which duplicates it or, on nodup
+	 * mounts, re-opens it if its type supports that.
+	 */
+	fdm = VFSTOFDESC(vp->v_mount);
+	reopen = (fdm->flags & FMNT_NODUP) != 0;
+	return (fdopen_hold(ap->a_td, fdn->fd_fd, reopen));
 }
 
 static int
