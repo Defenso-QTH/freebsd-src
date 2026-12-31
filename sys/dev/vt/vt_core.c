@@ -3400,8 +3400,10 @@ vt_replace_backend(const struct vt_driver *drv, void *softc)
 		vd->vd_driver->vd_postswitch(vd);
 
 #ifdef DEV_SPLASH
+	VT_LOCK(vd);
 	if (vd->vd_flags & VDF_SPLASH)
 		vtterm_splash(vd);
+	VT_UNLOCK(vd);
 #endif
 
 	if (vd->vd_flags & VDF_ASYNC) {
