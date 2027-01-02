@@ -54,6 +54,9 @@ In
 .Cd kern.vt.splash_cpu= Ns Ar 1
 .Cd kern.vt.splash_cpu_duration= Ns Ao Ar seconds Ac
 .Cd kern.vt.splash_cpu_style= Ns Ao Ar style Ac
+.Cd kern.vt.splash_frame_delay= Ns Ao Ar milliseconds Ac
+.Cd kern.vt.splash_frame_repeat= Ns Ar 0
+.Cd kern.vt.splash_frames= Ns Ao Ar count Ac
 .Cd kern.vt.splash_hold= Ns Ar 1
 .Cd kern.vt.splash_ncpu= Ns Ao Ar count Ac
 .Cd screen.font= Ns Ao Ar X Ac Ns x Ns Ao Ar Y Ac
@@ -309,6 +312,22 @@ Style of the logos enabled by
 .Va kern.vt.splash_cpu :
 0 for Tux, 1 for beastie, 2 for the orb.
 The default is 2.
+.It Va kern.vt.splash_frame_delay
+Time in milliseconds between two frames of an animated boot splash screen,
+from 40 to 1000.
+The default is 100.
+.It Va kern.vt.splash_frame_repeat
+Set to 0 to show the frames of an animated boot splash screen only once, and
+keep the last one on the screen.
+The default of 1 shows them in a loop.
+.It Va kern.vt.splash_frames
+Number of frames in the boot splash image described in
+.Xr splash 4 .
+The frames have the same height and are stacked vertically, the first one at
+the top.
+If the image height is not a multiple of this number, the image is not
+animated.
+The default of 1 is for a still image.
 .It Va kern.vt.splash_hold
 Set to 1 to keep the boot splash screen described in
 .Xr splash 4
