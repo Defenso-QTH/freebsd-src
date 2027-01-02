@@ -255,6 +255,21 @@ splash="/boot/images/freebsd-logo-rev.png"
 boot_mute="YES"
 .Ed
 .Pp
+With
+.Xr vt 4 ,
+the boot splash screen can be animated: stack the frames vertically in the
+image and set their number with:
+.Bd -literal -offset indent
+kern.vt.splash_frames="12"
+.Ed
+.Pp
+The
+.Pa graphics/ImageMagick7
+port can stack the frames:
+.Bd -literal -offset indent
+magick frame-*.png -append PNG32:splash.png
+.Ed
+.Pp
 A splash screen to be displayed at shutdown time can be specified with:
 .Bd -literal -offset indent
 shutdown_splash="/boot/images/freebsd-logo-rev.png"
